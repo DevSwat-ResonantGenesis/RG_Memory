@@ -436,9 +436,6 @@ async def retrieve_memory(
         if not req or not user_id:
             return False
 
-        if (req.headers.get("x-is-dev-override") or "").lower() == "true":
-            return True
-
         import httpx
 
         try:
