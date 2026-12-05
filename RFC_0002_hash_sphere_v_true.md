@@ -63,16 +63,23 @@ confidence gate: top gravity high → answer from memory (no LLM); low → provi
     "December launch" memory (rag 0.13, gravity 0.08) purely via the mesh.
   - 3d TODO — knowledge crystallization (raw→daily→crystal) + periodic drift/
     merge job (needs a scheduler; drift/merge are immutability-sensitive → archive).
-- **4 — blockchain universe**: PARTIAL 2026-07-01.
-  - DONE — on-chain proof-of-existence (hash_sphere_chain.py): every memory
-    anchored to the DSID distributed chain as tx_type='memory' (hashes only —
-    content_hash + 12-D position hash + relationship; content stays encrypted
-    off-chain). Fixed the endpoint (/distributed/transactions, not the 404'ing
-    /blockchain/transactions → why 0 tx ever recorded). tx_hash stored on the
-    record (extra_metadata.blockchain_tx, onchain=true). Verified: memories mined
-    into hash-chained blocks with merkle roots (block #2 seen). Relationship
-    typing user/agent/user_agent. Immutability enforced (rag_routes blocks
-    non-RAG deletes; archive-not-delete).
-  - 4b TODO — evidence ledger (E*=Σwᵢsᵢ per answer, hashed on-chain) + the
-    dual-class per-relationship chains (Class U / Class A) as first-class.
+- **4 — dual-class memory chain: DONE 2026-12-05** (services/memory_chain.py), on DSID-P.
+  The earlier "on-chain" anchoring posted to RG_DSID_Blockchain's /distributed chain, which kept
+  blocks in RAM (lost on restart), was never deployed in the slim core, and received raw user/org
+  ids. Replaced by:
+  - Class U chain per user (memories with a user), Class A chain per agent (its shared,
+    collective memory). Chain keys = HMAC(MEMORY_CHAIN_SECRET, "U:<user>" | "A:<agent>").
+  - Each memory → hash-only commitment (id, content hash, 12-D position hash) → RFC 6962 leaf.
+  - Sealer (MEMORY_CHAIN_SEAL_SECONDS, default 600): pending leaves → per-chain hash-linked
+    Merkle blocks → one DSID-P receipt per round (Merkle root over block hashes), signed by the
+    memory service's DSID (MEMORY_DSID_SEED) and published to log.dsid.dev-swat.com, which
+    enforces the receipt chain (no rewrite, no fork).
+  - GET /memory/chain/proof/{id} (owner only; anyone for Class A) returns leaf → block → round →
+    receipt → log index and verifies all of it, including the log's signed checkpoint against the
+    pinned log identity. Only round roots are public; content and identities never leave the DB.
+  - Collective memory (agent_global: agent_hash, no user) is written by internal services only
+    (agent tool memory_share), must be non-personal (ingest guard), and is recalled for every
+    user of that agent.
+  - TODO 4b: evidence ledger (E*=Σwᵢsᵢ per answer) as chain entries; on-chain memory-NFT/rental
+    semantics from the old dual_class_blocks design are out of scope.
 - **5 — cognitive loop** (optional, LLM-gated).
