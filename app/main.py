@@ -1,7 +1,6 @@
 import os
 import sys
 import logging
-import httpx
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
@@ -20,67 +19,6 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 logger = logging.getLogger(__name__)
-
-# Credit costs from pricing.yaml
-CREDIT_COSTS = {
-    "embed": 100,
-    "retrieve": 50,
-    "store": 20,
-    "delete": 5,
-    "per_mb": 1,
-    "per_gb": 1000,
-    "memory_write": 2,
-    "memory_read": 0,
-    "rag_upload": 10,
-}
-
-BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
-
-async def deduct_credits(
-    user_id: str,
-    amount: int,
-    reference_type: str,
-    description: str,
-    user_role: Optional[str] = None,
-    is_superuser: bool = False,
-    unlimited_credits: bool = False,
-) -> dict:
-    """Deduct credits from user's balance via billing service."""
-    if amount <= 0:
-        return {"status": "skipped", "reason": "no credits to deduct"}
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{BILLING_SERVICE_URL}/billing/credits/deduct",
-                json={
-                    "amount": amount,
-                    "reference_type": reference_type,
-                    "description": description,
-                },
-                headers={
-                    "X-User-Id": user_id,
-                    "X-User-Role": user_role or "user",
-                    "X-Is-Superuser": str(is_superuser).lower(),
-                    "X-Unlimited-Credits": str(unlimited_credits).lower(),
-                },
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            return response.json()
-    except Exception as e:
-        logger.warning(f"Credit deduction failed: {e}")
-        return {"error": str(e)}
-
-
-def _billing_flags_from_headers(headers) -> Dict[str, Any]:
-    """Extract the superuser/unlimited-credits/role context forwarded by the gateway,
-    mirroring RG_Chat's credit_deduction.py so memory-service billing calls get the
-    same bypass as chat_message deductions instead of always billing at face value."""
-    return {
-        "user_role": headers.get("x-user-role") or "user",
-        "is_superuser": (headers.get("x-is-superuser") or "").strip().lower() == "true",
-        "unlimited_credits": (headers.get("x-unlimited-credits") or "").strip().lower() in ("true", "1", "yes"),
-    }
 
 # Single service entrypoint
 app = FastAPI(
@@ -143,7 +81,7 @@ class EmbedRequest(BaseModel):
 
 @app.post("/memory/ingest")
 async def ingest_memory(request: MemoryIngestRequest, req: Request, background_tasks: BackgroundTasks = None):
-    """Ingest a memory into the system with credit deduction."""
+    """Ingest a memory into the system."""
     from .db import get_session
     from .routers import ingest_memory as ingest_memory_endpoint
     from .schemas import MemoryIngestRequest as RouterMemoryIngestRequest
@@ -161,21 +99,11 @@ async def ingest_memory(request: MemoryIngestRequest, req: Request, background_t
         event_timestamp=request.event_timestamp,
     )
 
-    # Deduct credits AFTER successful storage to avoid charging for failed operations
-    result = None
+    # Embedding cost (text-embedding-3-small, $0.02 per 1M tokens) is far below one credit per call,
+    # so memory operations are covered by plan credits rather than billed individually.
     async for session in get_session():
         try:
-            result = await ingest_memory_endpoint(payload=payload, background_tasks=background_tasks, session=session)
-            # Only deduct credits if storage succeeded
-            user_id = req.headers.get("x-user-id") or request.user_id
-            if user_id and result and getattr(result, "id", None):
-                billing_flags = _billing_flags_from_headers(req.headers)
-                await deduct_credits(
-                    user_id, CREDIT_COSTS["store"], "memory_store", f"Memory ingest from {request.source}",
-                    **billing_flags,
-                )
-                logger.info(f"💳 Deducted {CREDIT_COSTS['store']} credits for memory ingest")
-            return result
+            return await ingest_memory_endpoint(payload=payload, background_tasks=background_tasks, session=session)
         except Exception as e:
             logger.error(f"Memory ingest failed: {e}")
             return {"status": "failed", "error": str(e)}
@@ -184,12 +112,7 @@ async def ingest_memory(request: MemoryIngestRequest, req: Request, background_t
 
 @app.post("/memory/embed")
 async def embed_content(payload: EmbedRequest, request: Request = None):
-    """Embed content into vector space with credit deduction."""
-    user_id = request.headers.get("x-user-id") if request else None
-    if user_id:
-        billing_flags = _billing_flags_from_headers(request.headers) if request else {}
-        await deduct_credits(user_id, CREDIT_COSTS["embed"], "memory_embed", "Content embedding", **billing_flags)
-        logger.info(f"💳 Deducted {CREDIT_COSTS['embed']} credits for embedding")
+    """Embed content into vector space."""
 
     texts: List[str] = []
     if payload.texts:
