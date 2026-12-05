@@ -17,6 +17,16 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+# Words that are capitalized only because they start a sentence; never useful as anchors.
+_COMMON_WORDS = frozenset("""
+a an the and or but so if then than when while where what which who whom whose why how
+i me my mine we us our ours you your yours he him his she her hers it its they them their theirs
+this that these those there here is are was were be been being am do does did have has had
+will would should could can may might must shall not no yes all any some each every both
+in on at to for of with by from about into over after before since until also just only very
+today yesterday tomorrow please thanks thank hello hi hey ok okay well now still yet again
+""".split())
+
 
 class ResonanceHasher:
     """
@@ -102,11 +112,14 @@ class ResonanceHasher:
             matches = re.findall(pattern, text_lower)
             anchors.extend(matches)
 
-        # Also extract capitalized phrases as potential anchors
+        # Capitalized phrases are likely names (Lisbon, Biscuit, Rust). Skip common words that are
+        # only capitalized because they start a sentence ("The", "My", "We"): as anchors they
+        # substring-match almost every memory.
         caps_phrases = re.findall(r'\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b', text)
-        anchors.extend([p.lower() for p in caps_phrases])
+        names = [p.lower() for p in caps_phrases if p.lower() not in _COMMON_WORDS and len(p) > 2]
 
-        return list(set(anchors))[:max_anchors]
+        # Names first (most specific), then importance markers; stable order, no duplicates.
+        return list(dict.fromkeys(names + anchors))[:max_anchors]
     
     def calculate_resonance(self, hash1: str, hash2: str) -> float:
         """Calculate resonance score between two hashes (LEGACY — hash Hamming).
