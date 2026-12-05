@@ -110,6 +110,12 @@ async def extract_hash_sphere_memories(
     org_uuid = uuid.UUID(request.org_id) if request.org_id else None
     # Agent scope: an agent sees the user's general memories and its own, never another agent's.
     request_agent = getattr(request, "agent_hash", None) or None
+    if user_uuid is None:
+        # Every recall method below falls back to "all users" without a user filter: never allow that.
+        return HashSphereExtractResponse(
+            memories=[], query=request.query, query_hash="", query_xyz=[0.0, 0.0, 0.0],
+            query_resonance=0.0, total_found=0, extraction_methods_used=[], extraction_time_ms=0.0,
+        )
 
     # PATCH B: session scoping — narrow candidates to this conversation when provided
     session_uuid = None

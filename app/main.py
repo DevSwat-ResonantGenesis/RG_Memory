@@ -36,6 +36,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Browser requests (marked by the gateway) may only act as the signed-in user.
+from .identity import BindCallerIdentity
+app.add_middleware(BindCallerIdentity)
+
 from .embeddings import embeddings_generator
 from .visualizer_routes import router as visualizer_router
 
