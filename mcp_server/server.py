@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from dsid.encoding import b64u_decode, canonical_json
 from dsid.keys import InvalidDSID, verify_signature
@@ -34,6 +35,8 @@ logger = logging.getLogger("rg-memory-mcp")
 MEM = os.getenv("MEMORY_SERVICE_URL", "http://memory_service:8000").rstrip("/")
 AUTH = os.getenv("AUTH_SERVICE_URL", "http://auth_service:8000").rstrip("/")
 MAX_SKEW_MS = 10 * 60 * 1000
+# Public hostnames this server answers on (DNS-rebinding protection stays on for everything else).
+ALLOWED_HOSTS = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "api.rg.dev-swat.com,api.resonantgenesis.xyz").split(",") if h.strip()]
 
 _caller: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar("caller", default=None)
 
@@ -46,6 +49,11 @@ mcp = FastMCP(
         "is committed to a tamper-evident chain; memory_verify returns its proof."),
     stateless_http=True,
     json_response=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=ALLOWED_HOSTS + ["localhost:8000", "memory_mcp:8000"],
+        allowed_origins=[f"https://{h}" for h in ALLOWED_HOSTS],
+    ),
 )
 
 
