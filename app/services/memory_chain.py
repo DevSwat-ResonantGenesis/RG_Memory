@@ -49,6 +49,15 @@ def log_url() -> str:
     return _env("MEMORY_DSID_LOG_URL") or "https://log.dsid.dev-swat.com"
 
 
+# The production log's identity (its checkpoints are signed by this key); pinned so a proof can't be
+# "verified" against some other log. Override only when pointing MEMORY_DSID_LOG_URL elsewhere.
+DEFAULT_LOG_ID = "dsid:z6MkgCo2sJcG1HKwNrGArqyLwAbYCiy6kroZQcYFghZNmyy2"
+
+
+def log_id() -> str:
+    return _env("MEMORY_DSID_LOG_ID") or DEFAULT_LOG_ID
+
+
 def _secret() -> Optional[bytes]:
     s = _env("MEMORY_CHAIN_SECRET")
     return s.encode() if s else None
@@ -265,6 +274,30 @@ def verify(p: Dict[str, Any]) -> bool:
         return receipt["action"]["root"] == "sha256:" + r["root"]
     except (KeyError, ValueError, TypeError):
         return False
+
+
+async def log_inclusion(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Fetch and verify the log's inclusion proof for a published round receipt.
+    Returns {"verified": True, "epoch": n} or {"verified": False, "reason": "..."}."""
+    from ..vendor.dsid.checkpoint import verify_inclusion
+    from ..vendor.dsid.statement import VerificationError, parse_statement
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(p["log"]["inclusion"])
+        if resp.status_code != 200:
+            detail = (resp.json() or {}).get("detail", "") if resp.headers.get("content-type", "").startswith("application/json") else ""
+            return {"verified": False, "reason": detail or f"log returned {resp.status_code}"}
+        data = resp.json()
+        receipt = parse_statement(p["round"]["receipt"])
+        if data.get("index") != p["log"]["index"]:
+            return {"verified": False, "reason": "log index mismatch"}
+        cp = verify_inclusion(receipt, index=data["index"], proof_hex=data["proof"], checkpoint=data["checkpoint"],
+                              trusted_logs={log_id()})
+        return {"verified": True, "epoch": cp["epoch"], "tree_size": cp["size"], "log_id": log_id()}
+    except (VerificationError, KeyError, TypeError, ValueError) as e:
+        return {"verified": False, "reason": str(e)}
+    except httpx.HTTPError as e:
+        return {"verified": False, "reason": f"log unreachable: {e}"}
 
 
 async def run_once(session_factory) -> Dict[str, Any]:

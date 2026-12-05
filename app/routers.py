@@ -1223,7 +1223,9 @@ async def chain_proof(memory_id: str, user_id: Optional[str] = None, session: As
     if p is None:
         raise HTTPException(status_code=404, detail="No chain commitment for this memory")
     if "round" in p:
-        p["verified"] = memory_chain.verify(p)
+        p["verified"] = memory_chain.verify(p)                 # our chain: leaf → block → round → signed receipt
+    if p.get("status") == "published":
+        p["log"].update(await memory_chain.log_inclusion(p))   # public log: receipt is in a signed checkpoint
     return p
 
 
