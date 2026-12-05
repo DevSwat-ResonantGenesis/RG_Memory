@@ -117,27 +117,38 @@ CLUSTER_WORDS = {
 }
 
 # Temperature words
+# Temperature (RFC-0002 axis 7): urgency / intensity vs calm / unhurried. Kept free of plain
+# sentiment words (those belong to polarity) and of topic words, so the warm-cold direction
+# measures urgency rather than mood or subject.
 WARM_WORDS = {
-    "love", "enjoy", "excited", "happy", "glad", "need", "want", "help", "fix",
-    "urgent", "now", "immediately", "asap", "quickly", "hurry", "rush",
-    "amazing", "awesome", "hate", "angry", "frustrated",
+    "urgent", "urgently", "now", "immediately", "asap", "quickly", "hurry", "rush", "rushing",
+    "emergency", "critical", "deadline", "crisis", "panic", "panicking", "frantic", "desperate",
+    "alarm", "alarming", "danger", "dangerous", "instantly", "overdue", "escalate", "escalating",
+    "furious", "outraged", "livid", "stressed", "intense", "extreme", "severe", "chaos", "chaotic",
+    "scramble", "demand", "demanding", "pressing", "rapid", "fast", "explosive", "burning",
 }
 
 COLD_WORDS = {
-    "maybe", "perhaps", "consider", "analyze", "evaluate", "assess", "review",
-    "think", "ponder", "reflect", "contemplate", "study", "research",
-    "sometime", "eventually", "later", "whenever", "someday",
+    "calm", "calmly", "quiet", "quietly", "peaceful", "relaxed", "relax", "slow", "slowly",
+    "steady", "gentle", "gently", "routine", "someday", "eventually", "later", "whenever",
+    "sometime", "leisurely", "patient", "patiently", "unhurried", "serene", "tranquil", "still",
+    "idle", "casual", "easygoing", "gradually", "rest", "resting", "pause", "linger", "mellow",
+    "soothing", "comfortable", "lazy", "drowsy", "sleepy", "unwind", "optional", "whenever",
 }
 
-# Polarity words
+# Polarity (axis 8): positive vs negative valence.
 POSITIVE_WORDS = {
-    "love", "enjoy", "good", "great", "nice", "beautiful", "happy", "excited",
-    "glad", "amazing", "wonderful", "excellent", "perfect", "success", "win",
+    "love", "enjoy", "good", "great", "nice", "beautiful", "happy", "excited", "glad", "amazing",
+    "wonderful", "excellent", "perfect", "success", "win", "delighted", "grateful", "thankful",
+    "joy", "joyful", "proud", "brilliant", "fantastic", "pleased", "cheerful", "kind", "hopeful",
+    "celebrate", "awesome", "lovely", "thrilled", "relieved", "satisfied", "fortunate", "victory",
 }
 
 NEGATIVE_WORDS = {
-    "bad", "terrible", "hate", "sad", "problem", "bug", "issue", "fail",
-    "error", "wrong", "broken", "difficult", "hard", "frustrating",
+    "bad", "terrible", "hate", "sad", "problem", "bug", "issue", "fail", "error", "wrong",
+    "broken", "difficult", "hard", "frustrating", "awful", "horrible", "miserable", "depressed",
+    "angry", "disappointed", "upset", "lonely", "hopeless", "devastated", "heartbroken", "disaster",
+    "failure", "painful", "worried", "afraid", "disgusting", "ruined", "loss", "regret", "unhappy",
 }
 
 

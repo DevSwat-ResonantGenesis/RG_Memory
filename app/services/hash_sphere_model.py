@@ -24,6 +24,7 @@ That is the generalization Wave 1 lacked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -56,6 +57,13 @@ _CLUSTER_KEYS = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
 # affinity — otherwise unrelated texts get near-identical distributions and thus
 # spuriously high gravity. Temp applies to the standardized scores.
 _SOFTMAX_TEMP = 2.5
+
+
+def _seed_fingerprint() -> str:
+    """Identifies the seed vocabulary; an artifact built from other seeds is rebuilt, never reused."""
+    parts = [",".join(sorted(CLUSTER_WORDS[c])) for c in _CLUSTER_ORDER]
+    parts += [",".join(sorted(ws)) for ws in (WARM_WORDS, COLD_WORDS, POSITIVE_WORDS, NEGATIVE_WORDS)]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
 
 def _normalize(v: List[float]) -> List[float]:
@@ -103,6 +111,9 @@ class HashSphereModel:
         try:
             if _ARTIFACT.exists():
                 data = json.loads(_ARTIFACT.read_text())
+                if data.get("seeds") != _seed_fingerprint():
+                    logger.info("HashSphereModel: seed vocabulary changed; rebuilding prototypes")
+                    return False
                 self._cluster_centroids = {k: data["clusters"][k] for k in _CLUSTER_KEYS}
                 self._warm = data.get("warm")
                 self._cold = data.get("cold")
@@ -123,6 +134,7 @@ class HashSphereModel:
         try:
             _ARTIFACT.parent.mkdir(parents=True, exist_ok=True)
             _ARTIFACT.write_text(json.dumps({
+                "seeds": _seed_fingerprint(),
                 "clusters": self._cluster_centroids,
                 "warm": self._warm, "cold": self._cold,
                 "positive": self._positive, "negative": self._negative,
