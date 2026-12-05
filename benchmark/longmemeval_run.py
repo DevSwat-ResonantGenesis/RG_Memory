@@ -168,33 +168,34 @@ async def run():
     do_ingest = os.getenv("INGEST", "1") == "1"
     stats = collections.defaultdict(lambda: [0, 0, 0])  # type -> [correct, total, recall_hits]
     t0 = time.time()
-    async with httpx.AsyncClient() as client, open(OUT, "w") as out:
-        for i, q in enumerate(qs, 1):
-            if do_ingest:
-                n = await ingest(client, q)
-                print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns "
-                      f"({time.time() - t0:.0f}s elapsed)", flush=True)
-            mems, info = await retrieve(client, q)
-            evidence = set(q.get("answer_session_ids") or [])
-            hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
-            ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:1200]}" for m in mems) or "(no memories)"
-            qdate = (iso(q["question_date"]) or q["question_date"])[:10]
-            answer = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM,
-                                  f"Question date: {qdate}\n\nMemories:\n{ctx}\n\nQuestion: {q['question']}\nAnswer:")
-            verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, answer), max_tokens=10)
-            ok = verdict.strip().lower().startswith("yes")
-            s = stats[qtype(q)]
-            s[0] += ok
-            s[1] += 1
-            s[2] += bool(hit)
-            out.write(json.dumps({"id": q["question_id"], "type": qtype(q), "question": q["question"], "gold": q["answer"],
-                                  "answer": answer, "correct": ok, "evidence_retrieved": hit, **info,
-                                  "question_date": qdate,
-                                  "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
-                                           "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
-            out.flush()
-            print(f"    {'CORRECT' if ok else 'WRONG  '} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
-                  f"| {q['question'][:70]}", flush=True)
+    with open(OUT, "w") as out:
+      async with httpx.AsyncClient() as client:
+          for i, q in enumerate(qs, 1):
+              if do_ingest:
+                  n = await ingest(client, q)
+                  print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns "
+                        f"({time.time() - t0:.0f}s elapsed)", flush=True)
+              mems, info = await retrieve(client, q)
+              evidence = set(q.get("answer_session_ids") or [])
+              hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
+              ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:1200]}" for m in mems) or "(no memories)"
+              qdate = (iso(q["question_date"]) or q["question_date"])[:10]
+              answer = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM,
+                                    f"Question date: {qdate}\n\nMemories:\n{ctx}\n\nQuestion: {q['question']}\nAnswer:")
+              verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, answer), max_tokens=10)
+              ok = verdict.strip().lower().startswith("yes")
+              s = stats[qtype(q)]
+              s[0] += ok
+              s[1] += 1
+              s[2] += bool(hit)
+              out.write(json.dumps({"id": q["question_id"], "type": qtype(q), "question": q["question"], "gold": q["answer"],
+                                    "answer": answer, "correct": ok, "evidence_retrieved": hit, **info,
+                                    "question_date": qdate,
+                                    "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
+                                             "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
+              out.flush()
+              print(f"    {'CORRECT' if ok else 'WRONG  '} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
+                    f"| {q['question'][:70]}", flush=True)
 
     print("\n===== LongMemEval (RG_Memory) =====")
     tc = tt = 0
