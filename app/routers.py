@@ -41,7 +41,6 @@ logger = logging.getLogger(__name__)
 
 BLOCKCHAIN_SERVICE_URL = os.getenv("BLOCKCHAIN_SERVICE_URL", "http://blockchain_service:8000")
 BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
-PREMIUM_AGENT_GLOBAL_FEATURE = "hash_sphere_access"
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -432,34 +431,9 @@ async def retrieve_memory(
     except Exception:
         org_uuid = None
 
-    async def _allow_premium_agent_global(req: Optional[Request], user_id: Optional[str]) -> bool:
-        if not req or not user_id:
-            return False
-
-        import httpx
-
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(
-                    f"{BILLING_SERVICE_URL}/economic-state/{user_id}/check-feature/{PREMIUM_AGENT_GLOBAL_FEATURE}"
-                )
-            if resp.status_code != 200:
-                return False
-            data = resp.json()
-            return bool(data.get("allowed", False))
-        except Exception:
-            return False
-
-    allow_premium_agent_global = False
-    if effective_agent_hash and payload.user_id:
-        allow_premium_agent_global = await _allow_premium_agent_global(request, payload.user_id)
-
     def _tier_for(scope: str, metadata: Optional[Dict[str, Any]]) -> Optional[str]:
-        if scope == "agent_global":
-            if metadata and isinstance(metadata, dict) and metadata.get("tier") in {"public", "premium"}:
-                return metadata.get("tier")
-            return "public"
-        return "private"
+        # No premium tier: usage is paid in credits, so an agent's shared knowledge is open to its users.
+        return "shared" if scope == "agent_global" else "private"
 
     retrieval_mode = (payload.retrieval_mode or "embedding").strip().lower()
     if retrieval_mode not in {"embedding", "hash_sphere", "hybrid"}:
@@ -558,7 +532,7 @@ async def retrieve_memory(
         if payload.user_id:
             cache_query = (
                 f"{payload.query}||org:{payload.org_id}||agent:{effective_agent_hash}"
-                f"||agprem:{int(allow_premium_agent_global)}||mode:{retrieval_mode}||v3"
+                f"||mode:{retrieval_mode}||v3"
             )
             cached_results = semantic_cache.get(payload.user_id, cache_query)
             if cached_results:
@@ -616,8 +590,6 @@ async def retrieve_memory(
                         record_agent_hash = r.metadata.get("record_agent_hash")
 
                     tier = _tier_for(scope, r.metadata)
-                    if scope == "agent_global" and tier == "premium" and not allow_premium_agent_global:
-                        continue
 
                     merged[r.memory_id] = {
                         "_score": score,
@@ -801,8 +773,6 @@ async def retrieve_memory(
             scope = "agent_global"
 
         tier = _tier_for(scope, r.extra_metadata)
-        if scope == "agent_global" and tier == "premium" and not allow_premium_agent_global:
-            continue
 
         response_records.append(
             MemoryRecordResponse(
