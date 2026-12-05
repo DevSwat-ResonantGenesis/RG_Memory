@@ -9,7 +9,7 @@ SHARED_PATH = Path(__file__).resolve().parents[2] / "shared"
 if str(SHARED_PATH) not in sys.path:
     sys.path.insert(0, str(SHARED_PATH))
 
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -108,11 +108,13 @@ async def ingest_memory(request: MemoryIngestRequest, req: Request, background_t
     async for session in get_session():
         try:
             return await ingest_memory_endpoint(payload=payload, background_tasks=background_tasks, session=session)
+        except HTTPException:
+            raise  # rejected input (e.g. personal content in shared memory): keep its status
         except Exception as e:
             logger.error(f"Memory ingest failed: {e}")
-            return {"status": "failed", "error": str(e)}
+            raise HTTPException(status_code=500, detail="Memory ingest failed")
 
-    return {"status": "failed", "error": "no_db_session"}
+    raise HTTPException(status_code=503, detail="Memory database unavailable")
 
 @app.post("/memory/embed")
 async def embed_content(payload: EmbedRequest, request: Request = None):
