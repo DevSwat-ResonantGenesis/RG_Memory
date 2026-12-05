@@ -1,0 +1,214 @@
+"""
+LongMemEval harness for RG_Memory (https://github.com/xiaowu0162/LongMemEval).
+
+Per question: ingest its haystack (≈50 chat sessions, both roles, session dates as event time)
+→ /memory/hash-sphere/extract → answer LLM reads the dated memories → judge LLM grades with the
+LongMemEval per-type rubric (abstention questions: correct = says it can't be answered).
+Also reports retrieval recall: did any retrieved memory come from a session holding the answer.
+
+Prepare a stratified subset (fixed seed) from longmemeval_s_cleaned.json, then run inside the
+memory_service container:
+
+  python benchmark/longmemeval_run.py sample /path/longmemeval_s_cleaned.json /tmp/lme_subset.json 10
+  LME=/tmp/lme_subset.json python benchmark/longmemeval_run.py run
+
+Env (run):
+  LME            subset path
+  INGEST         "1" ingest haystacks (default); "0" reuse what an earlier run ingested
+  LIMIT          retrieval top-K (default 20)
+  CONCURRENCY    parallel ingests (default 8)
+  ANSWER_MODEL   default gpt-5.4-mini      JUDGE_MODEL  default gpt-4o (LongMemEval's judge)
+  OUT            per-question JSONL for failure analysis (default /tmp/lme_results.jsonl)
+"""
+import asyncio, collections, hashlib, json, os, random, sys, time, uuid
+from datetime import datetime
+
+import httpx
+
+MEM = os.getenv("MEM_URL", "http://localhost:8000")
+OPENAI = "https://api.openai.com/v1/chat/completions"
+LIMIT = int(os.getenv("LIMIT", "20"))
+CONCURRENCY = int(os.getenv("CONCURRENCY", "8"))
+ANSWER_MODEL = os.getenv("ANSWER_MODEL", "gpt-5.4-mini")
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
+OUT = os.getenv("OUT", "/tmp/lme_results.jsonl")
+
+
+def qtype(q):
+    return q["question_type"] + ("_abs" if q["question_id"].endswith("_abs") else "")
+
+
+def sample(src, dst, per_type):
+    """Fixed-seed stratified subset: per_type questions for each of the 6 types; for types with
+    abstention variants, one of them is an abstention question."""
+    data = json.load(open(src))
+    rng = random.Random(42)
+    by = collections.defaultdict(list)
+    for q in data:
+        by[qtype(q)].append(q)
+    picked = []
+    for base in sorted({q["question_type"] for q in data}):
+        abs_pool = by.get(base + "_abs", [])
+        n_abs = 1 if abs_pool else 0
+        picked += rng.sample(abs_pool, n_abs) + rng.sample(by[base], per_type - n_abs)
+    json.dump(picked, open(dst, "w"))
+    print(f"wrote {len(picked)} questions to {dst}:", dict(collections.Counter(qtype(q) for q in picked)))
+
+
+def bench_user(qid):
+    return str(uuid.UUID(hashlib.sha256(f"lme-{qid}".encode()).hexdigest()[:32]))
+
+
+def iso(d):
+    """'2023/05/20 (Sat) 02:21' → '2023-05-20T02:21:00'"""
+    try:
+        return datetime.strptime(d.split(" (")[0] + " " + d.split(") ")[1], "%Y/%m/%d %H:%M").isoformat()
+    except Exception:
+        return None
+
+
+async def openai(client, model, system, user, max_tokens=400):
+    key = os.environ["OPENAI_API_KEY"]
+    body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_completion_tokens": max_tokens}
+    for attempt in range(4):
+        try:
+            r = await client.post(OPENAI, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=90)
+            if r.status_code == 200:
+                return (r.json()["choices"][0]["message"].get("content") or "").strip()
+            if r.status_code in (429, 500, 502, 503):
+                await asyncio.sleep(2 ** attempt)
+                continue
+            return f"[llm error {r.status_code}: {r.text[:120]}]"
+        except httpx.HTTPError:
+            await asyncio.sleep(2 ** attempt)
+    return "[llm unavailable]"
+
+
+async def ingest(client, q):
+    user = bench_user(q["question_id"])
+    sem = asyncio.Semaphore(CONCURRENCY)
+    n = 0
+
+    async def one(content, when, sid):
+        nonlocal n
+        async with sem:
+            for attempt in range(3):
+                try:
+                    r = await client.post(f"{MEM}/memory/ingest", json={
+                        "user_id": user, "org_id": user, "source": "longmemeval", "content": content,
+                        "skip_enrichment": True, "event_timestamp": when, "metadata": {"session_id": sid}},
+                        timeout=60)
+                    if r.status_code == 200:
+                        n += 1
+                        return
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(1 + attempt)
+
+    tasks = []
+    for sid, date, session in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]):
+        when = iso(date)
+        for turn in session:
+            text = (turn.get("content") or "").strip()
+            if len(text) >= 3:
+                tasks.append(one(f"{turn.get('role', 'user')}: {text}", when, sid))
+    await asyncio.gather(*tasks)
+    return n
+
+
+async def retrieve(client, q):
+    user = bench_user(q["question_id"])
+    r = await client.post(f"{MEM}/memory/hash-sphere/extract", json={
+        "user_id": user, "org_id": user, "query": q["question"], "limit": LIMIT, "min_score": 0.0}, timeout=120)
+    if r.status_code != 200:
+        return [], {}
+    d = r.json()
+    return d.get("memories", []), {"confidence": d.get("confidence"), "methods": d.get("extraction_methods_used")}
+
+
+ANSWER_SYSTEM = (
+    "You are a personal assistant answering a question about the user's past conversations with you. "
+    "Use ONLY the memories below; each starts with the date it happened [YYYY-MM-DD]. Today is the question date. "
+    "For time questions, reason with those dates (count days/weeks/months between dates when asked). "
+    "If memories conflict, the most recent one is the current truth. If the memories do not contain the answer, "
+    "say you don't know. Answer concisely.")
+
+
+def judge_prompt(q, answer):
+    t, question, gold = q["question_type"], q["question"], q["answer"]
+    if q["question_id"].endswith("_abs"):
+        return (f"I will give you an unanswerable question, an explanation, and a response from a model. Please answer yes "
+                f"if the model correctly identifies the question as unanswerable. The model could say that the information is "
+                f"incomplete, or some other information is given but the asked information is not.\n\nQuestion: {question}\n\n"
+                f"Explanation: {gold}\n\nModel Response: {answer}\n\nDoes the model correctly identify the question as "
+                f"unanswerable? Answer yes or no only.")
+    base = (f"I will give you a question, a correct answer, and a response from a model. Please answer yes if the response "
+            f"contains the correct answer. Otherwise, answer no. If the response is equivalent to the correct answer or "
+            f"contains all the intermediate steps to get the correct answer, you should also answer yes. If the response only "
+            f"contains a subset of the information required by the answer, answer no.")
+    if t == "temporal-reasoning":
+        base += (" In addition, do not penalize off-by-one errors for the number of days. If the question asks for the number "
+                 "of days/weeks/months, etc., and the model makes off-by-one errors (e.g., predicting 19 days when the answer is "
+                 "18), the model's response is still correct.")
+    elif t == "knowledge-update":
+        base += (" If the response contains some previous information along with an updated answer, the response should be "
+                 "considered as correct as long as the updated answer is the required answer.")
+    elif t == "single-session-preference":
+        return (f"I will give you a question, a rubric for desired personalized response, and a response from a model. Please "
+                f"answer yes if the response satisfies the desired response. Otherwise, answer no. The model does not need to "
+                f"reflect all the points in the rubric. The response is correct as long as it recalls and utilizes the user's "
+                f"personal information correctly.\n\nQuestion: {question}\n\nRubric: {gold}\n\nModel Response: {answer}\n\n"
+                f"Is the model response correct? Answer yes or no only.")
+    return f"{base}\n\nQuestion: {question}\n\nCorrect Answer: {gold}\n\nModel Response: {answer}\n\nIs the model response correct? Answer yes or no only."
+
+
+async def run():
+    qs = json.load(open(os.environ["LME"]))
+    do_ingest = os.getenv("INGEST", "1") == "1"
+    stats = collections.defaultdict(lambda: [0, 0, 0])  # type -> [correct, total, recall_hits]
+    t0 = time.time()
+    async with httpx.AsyncClient() as client, open(OUT, "w") as out:
+        for i, q in enumerate(qs, 1):
+            if do_ingest:
+                n = await ingest(client, q)
+                print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns "
+                      f"({time.time() - t0:.0f}s elapsed)", flush=True)
+            mems, info = await retrieve(client, q)
+            evidence = set(q.get("answer_session_ids") or [])
+            hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
+            ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:1200]}" for m in mems) or "(no memories)"
+            qdate = (iso(q["question_date"]) or q["question_date"])[:10]
+            answer = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM,
+                                  f"Question date: {qdate}\n\nMemories:\n{ctx}\n\nQuestion: {q['question']}\nAnswer:")
+            verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, answer), max_tokens=10)
+            ok = verdict.strip().lower().startswith("yes")
+            s = stats[qtype(q)]
+            s[0] += ok
+            s[1] += 1
+            s[2] += bool(hit)
+            out.write(json.dumps({"id": q["question_id"], "type": qtype(q), "question": q["question"], "gold": q["answer"],
+                                  "answer": answer, "correct": ok, "evidence_retrieved": hit, **info,
+                                  "question_date": qdate,
+                                  "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
+                                           "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
+            out.flush()
+            print(f"    {'CORRECT' if ok else 'WRONG  '} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
+                  f"| {q['question'][:70]}", flush=True)
+
+    print("\n===== LongMemEval (RG_Memory) =====")
+    tc = tt = 0
+    for t in sorted(stats):
+        c, n, h = stats[t]
+        tc += c
+        tt += n
+        print(f"  {t:28s} {c}/{n} = {c / n:.3f}   evidence recall {h}/{n}")
+    print(f"  {'OVERALL':28s} {tc}/{tt} = {tc / tt:.3f}")
+    print(f"  answer={ANSWER_MODEL} judge={JUDGE_MODEL} top-K={LIMIT}  ({time.time() - t0:.0f}s)")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["sample"]:
+        sample(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    else:
+        asyncio.run(run())

@@ -603,6 +603,33 @@ async def extract_hash_sphere_memories(
             logger.warning("Agent scope filter failed, returning facts only: %s", e)
             all_memories = {k: v for k, v in all_memories.items() if str(k).startswith("fact_")}
 
+    # Dates + metadata for every recalled record: several recall paths (cosine, BM25, shared) don't
+    # carry them, and without the date the caller can't reason about time ("when", "before", "how long ago").
+    try:
+        need = []
+        for mid, m in all_memories.items():
+            if m.get("timestamp") and "metadata" in m:
+                continue
+            try:
+                need.append(uuid.UUID(mid))
+            except (ValueError, TypeError):
+                continue
+        if need:
+            rows = await session.execute(
+                select(MemoryRecord.id, MemoryRecord.created_at, MemoryRecord.extra_metadata)
+                .where(MemoryRecord.id.in_(need))
+            )
+            for rid, created, meta in rows.all():
+                m = all_memories.get(str(rid))
+                if m is None:
+                    continue
+                if not m.get("timestamp") and created:
+                    m["timestamp"] = created.isoformat()
+                if "metadata" not in m and isinstance(meta, dict):
+                    m["metadata"] = meta
+    except Exception as e:
+        logger.debug("Date/metadata fill skipped: %s", e)
+
     memories_list = list(all_memories.values())
 
     # ============================================
@@ -821,6 +848,7 @@ async def extract_hash_sphere_memories(
             magnetic_score=mem.get("magnetic_score", 0.0),
             gravity_force=mem.get("gravity_score", 0.0),  # 12-D hash-sphere gravity
             timestamp=mem.get("timestamp"),
+            metadata=mem.get("metadata"),
         ))
     
     extraction_time = (time.perf_counter() - start_time) * 1000
