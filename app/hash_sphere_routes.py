@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_session
@@ -108,6 +108,8 @@ async def extract_hash_sphere_memories(
     # Convert user_id/org_id to UUID if provided
     user_uuid = uuid.UUID(request.user_id) if request.user_id else None
     org_uuid = uuid.UUID(request.org_id) if request.org_id else None
+    # Agent scope: an agent sees the user's general memories and its own, never another agent's.
+    request_agent = getattr(request, "agent_hash", None) or None
 
     # PATCH B: session scoping — narrow candidates to this conversation when provided
     session_uuid = None
@@ -517,6 +519,8 @@ async def extract_hash_sphere_memories(
                 select(MemoryFact).where(
                     MemoryFact.user_id == user_uuid,
                     MemoryFact.status == "active",
+                    *([or_(MemoryFact.agent_hash.is_(None), MemoryFact.agent_hash == request_agent)]
+                      if request_agent else []),
                 ).order_by(MemoryFact.confidence.desc()).limit(20)
             )
             injected = 0
@@ -541,6 +545,31 @@ async def extract_hash_sphere_memories(
                 methods_used.append("facts")
     except Exception as e:
         logger.debug("Fact injection skipped: %s", e)
+
+    # Agent scope filter (covers every recall path above: cosine, BM25, proximity, mesh).
+    if request_agent and all_memories:
+        try:
+            record_ids = []
+            for mid in all_memories:
+                try:
+                    record_ids.append(uuid.UUID(mid))
+                except (ValueError, TypeError):
+                    continue  # facts ("fact_…") are scoped in their own query
+            if record_ids:
+                rows = await session.execute(
+                    select(MemoryRecord.id).where(
+                        MemoryRecord.id.in_(record_ids),
+                        MemoryRecord.agent_hash.isnot(None),
+                        MemoryRecord.agent_hash != request_agent,
+                    )
+                )
+                foreign = {str(r[0]) for r in rows.all()}
+                if foreign:
+                    all_memories = {k: v for k, v in all_memories.items() if k not in foreign}
+        except Exception as e:
+            # Fail closed: without a working scope check, keep only facts (already scoped).
+            logger.warning("Agent scope filter failed, returning facts only: %s", e)
+            all_memories = {k: v for k, v in all_memories.items() if str(k).startswith("fact_")}
 
     memories_list = list(all_memories.values())
 
@@ -677,6 +706,8 @@ async def extract_hash_sphere_memories(
                 base = max((float(m.get("hybrid_score", 0.0) or 0.0) for m in seed_dicts), default=0.6)
                 touched = 0
                 for f, hop in connected:
+                    if request_agent and f.agent_hash and f.agent_hash != request_agent:
+                        continue  # another agent's fact
                     fid = f"fact_{f.id}"
                     graph_score = base * (0.7 ** hop)  # elevated: connected to a top seed
                     existing = all_memories.get(fid)
