@@ -120,6 +120,9 @@ class HashSphereExtractRequest(BaseModel):
     use_rag_fallback: bool = True
     include_coordinates: bool = True
     apply_magnetic_pull: bool = True
+    # When the question is asked (ISO date/datetime). Recency and relative dates ("last week",
+    # "3 months ago", "currently") are measured from here. Default: now.
+    as_of: Optional[str] = None
 
 
 class HashSphereMemory(BaseModel):

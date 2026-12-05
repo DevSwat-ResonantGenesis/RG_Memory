@@ -120,7 +120,8 @@ async def ingest(client, q):
 async def retrieve(client, q):
     user = bench_user(q["question_id"])
     r = await client.post(f"{MEM}/memory/hash-sphere/extract", json={
-        "user_id": user, "org_id": user, "query": q["question"], "limit": LIMIT, "min_score": 0.0}, timeout=120)
+        "user_id": user, "org_id": user, "query": q["question"], "limit": LIMIT, "min_score": 0.0,
+        "as_of": iso(q["question_date"])}, timeout=120)
     if r.status_code != 200:
         return [], {}
     d = r.json()

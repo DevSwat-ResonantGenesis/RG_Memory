@@ -20,7 +20,7 @@ from .services.memory_encryption import decrypt_memory_content
 from .services.pgvector_search import pgvector_search
 from .services.hash_sphere_core import encode_core, gravity as hs_gravity, core_from_stored
 from .services.hash_sphere_model import hash_sphere_model
-from .services import hash_sphere_anchors, hash_sphere_mesh, hash_sphere_chain, reranker, hash_sphere_graph
+from .services import hash_sphere_anchors, hash_sphere_mesh, hash_sphere_chain, reranker, hash_sphere_graph, temporal_query
 from .schemas import (
     HashSphereExtractRequest,
     HashSphereExtractResponse,
@@ -39,6 +39,10 @@ from .schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Time-aware ranking (multiplicative on hybrid_score); env-tunable for benchmark sweeps.
+TIME_WINDOW_BOOST = float(os.getenv("MEMORY_TIME_WINDOW_BOOST", "0.5"))
+TIME_ORDER_BOOST = float(os.getenv("MEMORY_TIME_ORDER_BOOST", "0.35"))
 
 hash_sphere_router = APIRouter(prefix="/memory", tags=["hash-sphere"])
 public_router = APIRouter(prefix="/public", tags=["public"])
@@ -110,6 +114,14 @@ async def extract_hash_sphere_memories(
     org_uuid = uuid.UUID(request.org_id) if request.org_id else None
     # Agent scope: an agent sees the user's general memories and its own, never another agent's.
     request_agent = getattr(request, "agent_hash", None) or None
+    as_of_dt = datetime.now(timezone.utc)
+    if getattr(request, "as_of", None):
+        try:
+            as_of_dt = datetime.fromisoformat(str(request.as_of).replace("Z", "+00:00"))
+            if as_of_dt.tzinfo is None:
+                as_of_dt = as_of_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
     if user_uuid is None:
         # Every recall method below falls back to "all users" without a user filter: never allow that.
         return HashSphereExtractResponse(
@@ -699,7 +711,21 @@ async def extract_hash_sphere_memories(
     # CROSS-ENCODER precision rerank over the candidate pool — the sharpest
     # relevance signal (joint query-memory encoding). Bounded to cap latency.
     try:
-        pool = memories_list[:45]
+        # The pool must be the STRONGEST candidates, not the first ones inserted: earlier recall
+        # methods (keyword anchors, 3-D proximity) can add dozens of weak candidates before cosine
+        # runs, which used to push the best semantic matches out of the pool entirely (they then got
+        # rerank 0 while noise was normalized up to 1.0). Pool = top cosine ∪ top BM25 ∪ facts.
+        def _top(key, n):
+            ranked = sorted((m for m in memories_list if float(m.get(key, 0.0) or 0.0) > 0),
+                            key=lambda m: float(m.get(key, 0.0) or 0.0), reverse=True)
+            return ranked[:n]
+        pool, seen = [], set()
+        for m in _top("rag_score", 30) + _top("bm25_score", 10) + [m for m in memories_list if m.get("is_fact")][:10]:
+            if id(m) not in seen:
+                seen.add(id(m))
+                pool.append(m)
+        if not pool:
+            pool = memories_list[:45]
         docs = [m.get("content", "") or "" for m in pool]
         rr = await reranker.rerank_scores(request.query, docs)
         if rr:
@@ -733,7 +759,8 @@ async def extract_hash_sphere_memories(
             if mem.get("timestamp"):
                 try:
                     ts = datetime.fromisoformat(mem["timestamp"].replace('Z', '+00:00'))
-                    age_days = (datetime.now(ts.tzinfo) - ts).days
+                    age_days = ((as_of_dt if as_of_dt.tzinfo else as_of_dt.replace(tzinfo=timezone.utc))
+                                .astimezone(ts.tzinfo or timezone.utc) - ts).days
                     mem["recency_score"] = np.exp(-age_days / 30.0)
                 except Exception:
                     mem["recency_score"] = 0.5
@@ -741,6 +768,35 @@ async def extract_hash_sphere_memories(
                 mem["recency_score"] = 0.5
     
     ranked_memories = rank_memories(memories_list)
+
+    # TIME-AWARE RANKING: resolve time expressions against the question date and favor memories in
+    # the window it points at; for "currently/latest" questions order relevant memories newest-first,
+    # for "first/originally" oldest-first (knowledge updates, first occurrences).
+    try:
+        intent = temporal_query.parse(request.query, as_of_dt)
+        if intent.any and ranked_memories:
+            def _ts(m):
+                try:
+                    t = datetime.fromisoformat(str(m.get("timestamp")).replace("Z", "+00:00"))
+                    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+                except (ValueError, TypeError):
+                    return None
+            relevant = [m for m in ranked_memories[:40] if _ts(m) is not None]
+            if intent.window:
+                lo, hi = intent.window
+                for m in relevant:
+                    if lo <= _ts(m) < hi:
+                        m["hybrid_score"] = float(m.get("hybrid_score", 0.0)) * (1.0 + TIME_WINDOW_BOOST)
+                        m["in_time_window"] = True
+            if (intent.latest or intent.earliest) and len(relevant) > 1:
+                order = sorted(relevant, key=_ts, reverse=intent.latest)
+                for rank, m in enumerate(order):
+                    m["hybrid_score"] = float(m.get("hybrid_score", 0.0)) * (
+                        1.0 + TIME_ORDER_BOOST * (1.0 - rank / (len(order) - 1)))
+            ranked_memories.sort(key=lambda m: float(m.get("hybrid_score", 0.0) or 0.0), reverse=True)
+            methods_used.append("temporal")
+    except Exception as e:
+        logger.debug("Temporal ranking skipped: %s", e)
 
     # ============================================
     # MULTI-HOP KNOWLEDGE GRAPH (GAP 3): from the top query-relevant facts, traverse
