@@ -25,7 +25,7 @@ from .services.pgvector_search import pgvector_search, VectorSearchResult
 from .services.fact_extraction import fact_extraction_service
 from .services.hash_sphere_core import encode_core, gravity as hs_gravity, core_from_stored
 from .services.hash_sphere_model import hash_sphere_model
-from .services import hash_sphere_anchors, hash_sphere_chain
+from .services import hash_sphere_anchors, memory_chain
 from .shared_memory import personal_content_reason
 from .schemas import (
     MemoryIngestRequest,
@@ -40,53 +40,10 @@ from .schemas import (
 
 logger = logging.getLogger(__name__)
 
-BLOCKCHAIN_SERVICE_URL = os.getenv("BLOCKCHAIN_SERVICE_URL", "http://blockchain_service:8000")
 BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
-
-
-async def _anchor_onchain_task(
-    memory_id: str,
-    content_hash: Optional[str],
-    position_hash: Optional[str],
-    user_id: Optional[str],
-    org_id: Optional[str],
-    agent_hash: Optional[str],
-    source: Optional[str],
-    dominant_cluster: Optional[str],
-) -> None:
-    """Background task: anchor the memory on-chain (hashes only) and store the
-    resulting tx_hash on the record as proof-of-existence. Best-effort."""
-    try:
-        tx_hash = await hash_sphere_chain.anchor_memory(
-            memory_id=memory_id,
-            content_hash=content_hash,
-            position_hash=position_hash,
-            user_id=user_id,
-            org_id=org_id,
-            agent_hash=agent_hash,
-            source=source,
-            dominant_cluster=dominant_cluster,
-        )
-        if not tx_hash:
-            logger.warning("On-chain anchor for %s returned no tx_hash", memory_id)
-            return
-        # extra_metadata is a JSON (not JSONB) column, so read-modify-write via ORM
-        # rather than the jsonb || operator.
-        async with async_session() as s:
-            res = await s.execute(select(MemoryRecord).where(MemoryRecord.id == uuid.UUID(memory_id)))
-            rec = res.scalar_one_or_none()
-            if rec is not None:
-                meta = dict(rec.extra_metadata or {})
-                meta["blockchain_tx"] = tx_hash
-                meta["onchain"] = True
-                rec.extra_metadata = meta
-                await s.commit()
-        logger.info("Anchored memory %s on-chain: %s", memory_id, tx_hash[:16])
-    except Exception as e:
-        logger.debug("On-chain anchor task failed: %s", e)
 
 
 async def _extract_facts_task(
@@ -332,10 +289,7 @@ async def ingest_memory(
                 session.add(anchor)
             await session.commit()
 
-            # (On-chain anchoring is now per-memory via _anchor_onchain_task,
-            # scheduled below — proof-of-existence for the whole memory, not just
-            # keyword anchors, and posted to the correct /distributed endpoint.)
-
+        
         except Exception as e:
             logger.warning(f"Anchor creation failed (non-critical): {e}")
 
@@ -357,20 +311,15 @@ async def ingest_memory(
             payload.agent_hash,
         )
 
-    # RFC-0002 Wave 4: anchor this memory on-chain (hashes only) for immutable
-    # proof-of-existence. Best-effort background task.
-    if background_tasks is not None and not payload.skip_enrichment:
-        background_tasks.add_task(
-            _anchor_onchain_task,
-            str(record.id),
-            content_hash,
-            hs_core.hash(),
-            str(user_uuid) if user_uuid else None,
-            str(org_uuid) if org_uuid else None,
-            payload.agent_hash,
-            payload.source,
-            hs_core.dominant_cluster,
+    # RFC-0002 Wave 4: commit this memory to its chain (Class U: user, Class A: agent's shared memory).
+    # Hashes only; sealed into signed blocks and published to the DSID-P log by the chain sealer.
+    try:
+        await memory_chain.record(
+            session, memory_id=record.id, user_id=str(user_uuid) if user_uuid else None,
+            agent_hash=payload.agent_hash, content_hash=content_hash, position_hash=hs_core.hash(),
         )
+    except Exception as e:
+        logger.warning("Memory chain commitment failed for %s: %s", record.id, e)
 
     # Return decrypted content in response with FULL Hash Sphere coordinates
     return MemoryRecordResponse(
@@ -1232,3 +1181,55 @@ async def get_project_files(
         total=len(files),
     )
 
+
+
+# ---------------------------------------------------------------- memory chain (proofs)
+
+@router.get("/chain/status")
+async def chain_status(session: AsyncSession = Depends(get_session)):
+    """Who signs the memory chain, where it is published, and how far it has got."""
+    from .models import MemoryChainBatch
+    from sqlalchemy import func as _f
+    key = memory_chain.signer()
+    last = (await session.execute(
+        select(MemoryChainBatch).order_by(MemoryChainBatch.receipt_seq.desc()).limit(1)
+    )).scalar_one_or_none()
+    published = (await session.execute(
+        select(_f.count()).select_from(MemoryChainBatch).where(MemoryChainBatch.log_index.isnot(None))
+    )).scalar() or 0
+    return {
+        "enabled": memory_chain.enabled(),
+        "signer": key.dsid if key else None,
+        "log": memory_chain.log_url(),
+        "pending_entries": await memory_chain.pending_count(session),
+        "receipts": (last.receipt_seq + 1) if last else 0,
+        "published_receipts": int(published),
+        "last_receipt": {"seq": last.receipt_seq, "id": last.receipt_id, "log_index": last.log_index} if last else None,
+    }
+
+
+@router.get("/chain/proof/{memory_id}")
+async def chain_proof(memory_id: str, user_id: Optional[str] = None, session: AsyncSession = Depends(get_session)):
+    """Proof that a memory existed, unchanged, at sealing time. Only for its owner (or anyone, for an
+    agent's shared memory). Browser requests always carry the caller's own user_id (identity binding)."""
+    try:
+        mid = uuid.UUID(memory_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Not found")
+    rec = await session.get(MemoryRecord, mid)
+    if rec is None or (rec.user_id is not None and user_id is not None and str(rec.user_id) != str(user_id)):
+        raise HTTPException(status_code=404, detail="Not found")
+    p = await memory_chain.proof(session, memory_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="No chain commitment for this memory")
+    if "round" in p:
+        p["verified"] = memory_chain.verify(p)
+    return p
+
+
+@router.post("/chain/seal")
+async def chain_seal(request: Request):
+    """Seal and publish now (internal only; the sealer also runs on a timer)."""
+    if request.headers.get("x-rg-via-gateway") == "1":
+        raise HTTPException(status_code=403, detail="Internal only")
+    return await memory_chain.run_once(async_session)

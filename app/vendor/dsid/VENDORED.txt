@@ -1,0 +1,2 @@
+Vendored from DSID_Protocol python/src/dsid at commit 4901671 (Apache-2.0).
+Update by copying that directory again; do not edit here.

@@ -280,3 +280,35 @@ async def cluster_stats():
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8002)
+
+
+# ---------------------------------------------------------------- memory chain sealer
+# Seals pending memory commitments into Class U / Class A blocks and publishes the signed round
+# receipt to the DSID-P log. One loop per process; a Postgres advisory lock keeps it single-writer.
+import asyncio as _asyncio
+import os as _os
+
+_chain_task = None
+
+
+async def _chain_sealer() -> None:
+    from .db import async_session
+    from .services import memory_chain
+    interval = max(30, int(_os.getenv("MEMORY_CHAIN_SEAL_SECONDS", "600")))
+    if not memory_chain.enabled():
+        logger.warning("Memory chain disabled: set MEMORY_DSID_SEED and MEMORY_CHAIN_SECRET")
+        return
+    while True:
+        await _asyncio.sleep(interval)
+        try:
+            result = await memory_chain.run_once(async_session)
+            if result.get("sealed") or result.get("published"):
+                logger.info("Memory chain: %s", result)
+        except Exception as e:  # keep the loop alive; the next round retries
+            logger.warning("Memory chain round failed: %s", e)
+
+
+@app.on_event("startup")
+async def _start_chain_sealer() -> None:
+    global _chain_task
+    _chain_task = _asyncio.create_task(_chain_sealer())

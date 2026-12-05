@@ -849,15 +849,6 @@ async def extract_hash_sphere_memories(
     if answer_from_memory and response_memories:
         weighted = [(m.id, float(m.hybrid_score or 0.0)) for m in response_memories]
         evidence_hash_val = hash_sphere_chain.evidence_hash(query_hash, weighted)
-        try:
-            import asyncio as _asyncio
-            _asyncio.create_task(hash_sphere_chain.anchor_evidence(
-                query_hash=query_hash, weighted=weighted,
-                user_id=request.user_id, agent_hash=getattr(request, "agent_hash", None),
-                confidence=confidence,
-            ))
-        except Exception as e:
-            logger.debug("Evidence anchor scheduling skipped: %s", e)
 
     return HashSphereExtractResponse(
         memories=response_memories,

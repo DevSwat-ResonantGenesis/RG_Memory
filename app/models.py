@@ -261,3 +261,57 @@ class ResonanceCluster(Base):
     extra_metadata = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+# ---------------------------------------------------------------- memory chain (RFC-0002 Wave 4)
+# Dual-class, append-only commitment chains. Class U: one chain per user. Class A: one chain per
+# agent (its shared, collective memory). Commitments hold hashes only; chain keys are HMACs of the
+# owner id, so nothing here or in the public log identifies a person. See services/memory_chain.py.
+
+class MemoryChainEntry(Base):
+    """One memory's commitment, waiting for (or sealed into) a block of its chain."""
+    __tablename__ = "memory_chain_entries"
+
+    memory_id = Column(UUID(as_uuid=True), primary_key=True)
+    chain_class = Column(String(1), nullable=False)          # "U" or "A"
+    chain_key = Column(String(64), nullable=False)           # HMAC(secret, class:owner id), hex
+    commitment = Column(JSON, nullable=False)                # canonical fields the leaf hashes
+    leaf = Column(String(64), nullable=False)                # RFC 6962 leaf hash, hex
+    block_id = Column(Integer, nullable=True, index=True)    # NULL until sealed
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_memory_chain_entries_pending", "chain_class", "chain_key", "block_id"),)
+
+
+class MemoryChainBlock(Base):
+    """A hash-linked block of one chain: Merkle root over its entries' leaves."""
+    __tablename__ = "memory_chain_blocks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chain_class = Column(String(1), nullable=False)
+    chain_key = Column(String(64), nullable=False)
+    height = Column(Integer, nullable=False)
+    prev_hash = Column(String(64), nullable=True)            # previous block of the same chain
+    merkle_root = Column(String(64), nullable=False)
+    size = Column(Integer, nullable=False)
+    block_hash = Column(String(64), nullable=False, unique=True)
+    batch_id = Column(Integer, nullable=True, index=True)
+    sealed_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ux_memory_chain_blocks_chain_height", "chain_class", "chain_key", "height", unique=True),)
+
+
+class MemoryChainBatch(Base):
+    """One sealing round: Merkle root over its blocks, signed as a DSID-P receipt and published."""
+    __tablename__ = "memory_chain_batches"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    merkle_root = Column(String(64), nullable=False)
+    block_count = Column(Integer, nullable=False)
+    entry_count = Column(Integer, nullable=False)
+    receipt_seq = Column(Integer, nullable=False, unique=True)
+    receipt_id = Column(String(128), nullable=False)
+    statement = Column(JSON, nullable=False)                 # the signed receipt
+    log_index = Column(Integer, nullable=True)               # position in the DSID-P log once published
+    published_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
