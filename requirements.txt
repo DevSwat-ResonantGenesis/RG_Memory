@@ -1,7 +1,10 @@
+# CPU-only torch (servers have no GPU; the CUDA build adds ~5 GB per image)
+--extra-index-url https://download.pytorch.org/whl/cpu
 fastapi
 uvicorn[standard]
 sqlalchemy[asyncio]
 asyncpg
+psycopg2-binary
 pgvector
 alembic
 pydantic
