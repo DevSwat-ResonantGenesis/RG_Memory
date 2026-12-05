@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy import select, func, and_, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,7 @@ from .services.fact_extraction import fact_extraction_service
 from .services.hash_sphere_core import encode_core, gravity as hs_gravity, core_from_stored
 from .services.hash_sphere_model import hash_sphere_model
 from .services import hash_sphere_anchors, hash_sphere_chain
+from .shared_memory import personal_content_reason
 from .schemas import (
     MemoryIngestRequest,
     MemoryRecordResponse,
@@ -149,6 +150,14 @@ async def ingest_memory(
         chat_uuid = uuid.UUID(payload.chat_id) if payload.chat_id else None
     except Exception:
         chat_uuid = None
+
+    if user_uuid is None:
+        # No user = the agent's shared memory (read by all of the agent's users): general knowledge only.
+        if not payload.agent_hash:
+            raise HTTPException(status_code=400, detail="user_id or agent_hash is required")
+        reason = personal_content_reason(payload.content)
+        if reason:
+            raise HTTPException(status_code=422, detail=reason)
 
     # Generate embedding FIRST so it can drive XYZ coordinate calculation
     # This ensures Hash Sphere coordinates are SEMANTIC (similar text → similar xyz)

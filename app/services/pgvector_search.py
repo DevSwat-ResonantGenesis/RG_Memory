@@ -331,9 +331,10 @@ class PgVectorSearch:
             if user_id:
                 result["user_global"] = await self._search_fallback(
                     session, query_embedding, user_id, org_id, None, True, False, limit, min_similarity)
-            if agent_hash and org_id:
+            if agent_hash:
+                # Shared agent memory belongs to the agent, across all of its users (not one org).
                 result["agent_global"] = await self._search_fallback(
-                    session, query_embedding, None, org_id, agent_hash, False, True, limit, min_similarity)
+                    session, query_embedding, None, None, agent_hash, False, True, limit, min_similarity)
             return result
 
         try:
@@ -374,7 +375,8 @@ class PgVectorSearch:
                 """)
                 params["uid2"] = user_id
 
-            if agent_hash and org_id:
+            if agent_hash:
+                # Shared agent memory belongs to the agent, across all of its users (not one org).
                 scopes.append(f"""
                     SELECT 'agent_global' AS scope, me.memory_id::text, mr.content, mr.hash,
                            mr.user_id::text AS record_user_id, mr.agent_hash AS record_agent_hash,
@@ -382,10 +384,9 @@ class PgVectorSearch:
                            1 - (me.embedding <=> CAST(:query_embedding AS vector)) AS similarity
                     FROM memory_embeddings me
                     JOIN memory_records mr ON me.memory_id = mr.id
-                    WHERE me.org_id = :oid AND mr.agent_hash = :ahash_g AND mr.user_id IS NULL {archive_filter}
+                    WHERE mr.agent_hash = :ahash_g AND mr.user_id IS NULL {archive_filter}
                     ORDER BY me.embedding <=> CAST(:query_embedding AS vector) LIMIT :lim
                 """)
-                params["oid"] = org_id
                 params["ahash_g"] = agent_hash
 
             if not scopes:

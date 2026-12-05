@@ -368,6 +368,32 @@ async def extract_hash_sphere_memories(
             pass
     
     # ============================================
+    # SHARED AGENT MEMORY (collective): what this agent learned across all of its users.
+    # Records with this agent_hash and no user; general knowledge only (enforced at ingest).
+    # ============================================
+    if request_agent and query_embedding:
+        try:
+            shared = await pgvector_search.search_similar(
+                session=session,
+                query_embedding=query_embedding,
+                agent_hash=request_agent,
+                require_user_id_null=True,
+                limit=request.limit,
+            )
+            for r in shared:
+                if not r.content or len(r.content) < 10 or r.memory_id in all_memories:
+                    continue
+                all_memories[r.memory_id] = {
+                    "id": r.memory_id, "content": r.content, "type": "shared", "scope": "shared",
+                    "hash": r.hash, "xyz": list(r.xyz) if r.xyz else None,
+                    "rag_score": r.similarity, "resonance_score": r.resonance_score or 0.0, "timestamp": None,
+                }
+            if shared:
+                methods_used.append("agent_shared")
+        except Exception as e:
+            logger.debug("Shared agent recall skipped: %s", e)
+
+    # ============================================
     # METHOD 5: BM25 full-text search (keyword matching)
     # ============================================
     try:
