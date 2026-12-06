@@ -916,6 +916,29 @@ async def extract_hash_sphere_memories(
             or bool(m.get("is_graph"))  # multi-hop knowledge-graph fact
         ]
 
+    # Session scope, final pass: mesh, facts and knowledge-graph recall run after the early filter, so
+    # re-check everything here. A fact belongs to the chat of the memory it was distilled from.
+    # Fails closed: if the check errors, a scoped request returns nothing rather than other chats.
+    if session_uuid and ranked_memories:
+        try:
+            def _src(m):
+                return m.get("source_memory_id") if m.get("is_fact") else m.get("id")
+            ids = []
+            for m in ranked_memories:
+                try:
+                    ids.append(uuid.UUID(str(_src(m))))
+                except (ValueError, TypeError):
+                    continue
+            allowed = set()
+            if ids:
+                rows = await session.execute(select(MemoryRecord.id).where(
+                    MemoryRecord.id.in_(ids), MemoryRecord.chat_id == session_uuid))
+                allowed = {str(r[0]) for r in rows.all()}
+            ranked_memories = [m for m in ranked_memories if str(_src(m)) in allowed]
+        except Exception as e:
+            logger.warning("Session scope check failed, returning no memories: %s", e)
+            ranked_memories = []
+
     top_memories = ranked_memories[:request.limit]
 
     # Self-organizing mesh (Wave 3c): co-retrieved memories wire together.
