@@ -18,7 +18,13 @@ Env (run):
   LIMIT          retrieval top-K (default 20)
   CONCURRENCY    parallel ingests (default 8)
   ANSWER_MODEL   default gpt-5.4-mini      JUDGE_MODEL  default gpt-4o (LongMemEval's judge)
-  OUT            per-question JSONL for failure analysis (default /tmp/lme_results.jsonl)
+  OUT            per-question JSONL for failure analysis (default /tmp/lme_results.jsonl). If it exists, questions
+                 already in it are skipped and counted (resume after a crash or restart).
+  ENRICH         "1" turn fact extraction on at ingest and wait for the facts to settle before retrieving
+  USER_SALT      namespace for benchmark user ids (use a different one per configuration, e.g. "enrich-")
+  CLEANUP        "1" delete each question's benchmark user from the memory DB after grading (keeps the DB small)
+
+Run against the isolated `memory_bench` service (separate database), never the production memory service.
 """
 import asyncio, collections, hashlib, json, os, random, sys, time, uuid
 from datetime import datetime
@@ -33,6 +39,10 @@ CONCURRENCY = int(os.getenv("CONCURRENCY", "8"))
 ANSWER_MODEL = os.getenv("ANSWER_MODEL", "gpt-5.4-mini")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
 OUT = os.getenv("OUT", "/tmp/lme_results.jsonl")
+ENRICH = os.getenv("ENRICH", "0") == "1"
+USER_SALT = os.getenv("USER_SALT", "")
+CLEANUP = os.getenv("CLEANUP", "0") == "1"
+USER_TABLES = ("memory_facts", "memory_anchors", "memory_chunks", "memory_edges", "memory_embeddings", "memory_records")
 
 
 def qtype(q):
@@ -60,8 +70,41 @@ def sample(src, dst, per_type, seed=42, exclude=None):
     print(f"wrote {len(picked)} questions to {dst}:", dict(collections.Counter(qtype(q) for q in picked)))
 
 
-def bench_user(qid):
-    return str(uuid.UUID(hashlib.sha256(f"lme-{qid}".encode()).hexdigest()[:32]))
+def bench_user(qid, salt=None):
+    return str(uuid.UUID(hashlib.sha256(f"lme-{USER_SALT if salt is None else salt}{qid}".encode()).hexdigest()[:32]))
+
+
+async def _sql(query, params):
+    from sqlalchemy import text  # only inside the memory container
+    from app.db import async_session
+    async with async_session() as s:
+        r = await s.execute(text(query), params)
+        await s.commit()
+        return r
+
+
+async def wait_for_facts(user, max_wait=900):
+    """Fact extraction runs as background tasks after each ingest returns; wait until the user's fact
+    count stops growing (3 polls 5 s apart) before retrieving."""
+    last, stable, t0 = -1, 0, time.time()
+    while time.time() - t0 < max_wait:
+        n = (await _sql("SELECT count(*) FROM memory_facts WHERE user_id = :u", {"u": user})).scalar()
+        stable = stable + 1 if n == last else 0
+        if stable >= 3:
+            return n
+        last = n
+        await asyncio.sleep(5)
+    return last
+
+
+async def purge_user(user):
+    """Delete one benchmark user's rows from every per-user memory table."""
+    cols = await _sql("SELECT table_name FROM information_schema.columns WHERE column_name = 'user_id' "
+                      "AND table_name = ANY(:t)", {"t": list(USER_TABLES)})
+    have = {r[0] for r in cols}
+    for t in USER_TABLES:
+        if t in have:
+            await _sql(f"DELETE FROM {t} WHERE user_id = :u", {"u": user})
 
 
 def iso(d):
@@ -102,7 +145,7 @@ async def ingest(client, q):
                 try:
                     r = await client.post(f"{MEM}/memory/ingest", json={
                         "user_id": user, "org_id": user, "source": "longmemeval", "content": content,
-                        "skip_enrichment": True, "event_timestamp": when, "metadata": {"session_id": sid}},
+                        "skip_enrichment": not ENRICH, "event_timestamp": when, "metadata": {"session_id": sid}},
                         timeout=60)
                     if r.status_code == 200:
                         n += 1
@@ -179,13 +222,26 @@ async def run():
     do_ingest = os.getenv("INGEST", "1") == "1"
     stats = collections.defaultdict(lambda: [0, 0, 0])  # type -> [correct, total, recall_hits]
     t0 = time.time()
-    with open(OUT, "w") as out:
+    done = set()
+    if os.path.exists(OUT):
+        for line in open(OUT):
+            r = json.loads(line)
+            done.add(r["id"])
+            st = stats[r["type"]]
+            st[0] += bool(r["correct"])
+            st[1] += 1
+            st[2] += bool(r.get("evidence_retrieved"))
+        print(f"resuming: {len(done)} questions already graded in {OUT}", flush=True)
+    with open(OUT, "a") as out:
       async with httpx.AsyncClient() as client:
           for i, q in enumerate(qs, 1):
+              if q["question_id"] in done:
+                  continue
               if do_ingest:
                   n = await ingest(client, q)
-                  print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns "
-                        f"({time.time() - t0:.0f}s elapsed)", flush=True)
+                  facts = await wait_for_facts(bench_user(q["question_id"])) if ENRICH else None
+                  print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns"
+                        f"{f', {facts} facts' if ENRICH else ''} ({time.time() - t0:.0f}s elapsed)", flush=True)
               mems, info = await retrieve(client, q)
               evidence = set(q.get("answer_session_ids") or [])
               hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
@@ -206,6 +262,8 @@ async def run():
                                     "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
                                              "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
               out.flush()
+              if CLEANUP:
+                  await purge_user(bench_user(q["question_id"]))
               print(f"    {'CORRECT' if ok else 'WRONG  '} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
                     f"| {q['question'][:70]}", flush=True)
 
@@ -217,7 +275,7 @@ async def run():
         tt += n
         print(f"  {t:28s} {c}/{n} = {c / n:.3f}   evidence recall {h}/{n}")
     print(f"  {'OVERALL':28s} {tc}/{tt} = {tc / tt:.3f}")
-    print(f"  answer={ANSWER_MODEL} judge={JUDGE_MODEL} top-K={LIMIT}  ({time.time() - t0:.0f}s)")
+    print(f"  answer={ANSWER_MODEL} judge={JUDGE_MODEL} top-K={LIMIT} enrich={ENRICH}  ({time.time() - t0:.0f}s)")
 
 
 if __name__ == "__main__":

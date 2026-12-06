@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_session
@@ -46,6 +46,37 @@ TIME_ORDER_BOOST = float(os.getenv("MEMORY_TIME_ORDER_BOOST", "0.35"))
 
 hash_sphere_router = APIRouter(prefix="/memory", tags=["hash-sphere"])
 public_router = APIRouter(prefix="/public", tags=["public"])
+
+
+_FACT_WORD = _re.compile(r"[A-Za-z0-9]{2,}")
+
+
+def _fact_tsquery(query: str) -> Optional[str]:
+    """OR-query of the question's words for Postgres full text (english config drops stopwords)."""
+    words = list(dict.fromkeys(w.lower() for w in _FACT_WORD.findall(query or "")))[:24]
+    return " | ".join(words) or None
+
+
+async def _date_facts_from_sources(session: AsyncSession, entries) -> None:
+    """A fact was distilled from a memory: give it that memory's date (event time) and metadata, not
+    the moment extraction ran. Falls back to the fact's own created_at."""
+    want = {}
+    for e in entries:
+        sid = e.get("source_memory_id")
+        if sid:
+            want.setdefault(sid, []).append(e)
+    if not want:
+        return
+    rows = await session.execute(
+        select(MemoryRecord.id, MemoryRecord.created_at, MemoryRecord.extra_metadata)
+        .where(MemoryRecord.id.in_([uuid.UUID(k) for k in want]))
+    )
+    for rid, created, meta in rows.all():
+        for e in want.get(str(rid), []):
+            if created:
+                e["timestamp"] = created.isoformat()
+            if isinstance(meta, dict):
+                e["metadata"] = meta
 
 
 @hash_sphere_router.post("/hash-sphere/extract", response_model=HashSphereExtractResponse)
@@ -559,16 +590,26 @@ async def extract_hash_sphere_memories(
     # ============================================
     try:
         if user_uuid:
-            frows = await session.execute(
-                select(MemoryFact).where(
-                    MemoryFact.user_id == user_uuid,
-                    MemoryFact.status == "active",
-                    *([or_(MemoryFact.agent_hash.is_(None), MemoryFact.agent_hash == request_agent)]
-                      if request_agent else []),
-                ).order_by(MemoryFact.confidence.desc()).limit(20)
-            )
+            # Facts relevant to THIS question (full-text OR match, ranked), not just the most
+            # confident ones: a real user has thousands of facts and nearly all have confidence 1.0.
+            tsq = _fact_tsquery(request.query)
+            fact_rows = []
+            if tsq:
+                tsv = func.to_tsvector("english", MemoryFact.fact)
+                q = func.to_tsquery("english", tsq)
+                frows = await session.execute(
+                    select(MemoryFact).where(
+                        MemoryFact.user_id == user_uuid,
+                        MemoryFact.status == "active",
+                        tsv.op("@@")(q),
+                        *([or_(MemoryFact.agent_hash.is_(None), MemoryFact.agent_hash == request_agent)]
+                          if request_agent else []),
+                    ).order_by(func.ts_rank(tsv, q).desc(), MemoryFact.confidence.desc()).limit(20)
+                )
+                fact_rows = frows.scalars().all()
             injected = 0
-            for f in frows.scalars().all():
+            new_facts = []
+            for f in fact_rows:
                 if not f.fact or len(f.fact) < 4:
                     continue
                 fid = f"fact_{f.id}"
@@ -583,8 +624,11 @@ async def extract_hash_sphere_memories(
                     "resonance_score": 0.0,
                     "is_fact": True,
                     "timestamp": f.created_at.isoformat() if f.created_at else None,
+                    "source_memory_id": str(f.memory_id) if f.memory_id else None,
                 }
+                new_facts.append(all_memories[fid])
                 injected += 1
+            await _date_facts_from_sources(session, new_facts)
             if injected:
                 methods_used.append("facts")
     except Exception as e:
@@ -840,7 +884,9 @@ async def extract_hash_sphere_memories(
                             "rag_score": 0.0, "gravity_score": 0.0,
                             "hybrid_score": graph_score,
                             "timestamp": f.created_at.isoformat() if f.created_at else None,
+                            "source_memory_id": str(f.memory_id) if f.memory_id else None,
                         }
+                        await _date_facts_from_sources(session, [entry])
                         all_memories[fid] = entry
                         ranked_memories.append(entry)
                         touched += 1
