@@ -51,7 +51,9 @@ class BindCallerIdentity:
             return await self.app(scope, receive, send)  # internal call on the private network
 
         path = scope.get("path", "")
-        if path in ("/health", "/") or path.startswith(("/docs", "/openapi", "/public/")):
+        # Static visualizer pages carry no data (their own fetches authenticate); embedded as iframes.
+        is_static_page = scope.get("method") == "GET" and path.startswith("/memory/visualizer/")
+        if path in ("/health", "/") or path.startswith(("/docs", "/openapi", "/public/")) or is_static_page:
             return await self.app(scope, receive, send)
 
         user_id = (h.get(b"x-user-id") or b"").decode().strip()
