@@ -18,7 +18,7 @@ Mem0 ~49-66%).
 | Fact extraction | Mem0/Zep | ✅ + injected into retrieval |
 | Contradiction/supersede | Mem0/Zep | ✅ |
 | **Multi-hop entity graph** | OMEGA/Hindsight | ✅ NEW (hash_sphere_graph.py) |
-| **Temporal reasoning** (validity windows) | Zep/Graphiti | ❌ **GAP** |
+| **Temporal reasoning** (as_of, time windows, latest/earliest intent) | Zep/Graphiti | ✅ 2026-12-05 (validity windows on facts still TODO) |
 | Cross-memory synthesis | OMEGA | ⚠️ partial (mesh + graph) |
 | **Physics-informed 12-D manifold** | NOBODY | ✅ unique |
 | **Self-organizing associative mesh** | NOBODY | ✅ unique |
@@ -52,3 +52,8 @@ already built; the campaign is measure → find failures → close → repeat.
   already lead well.
 - Wave 3d crystallization + periodic drift job.
 - Chat consuming answer_from_memory (no-LLM recall in the product).
+
+## Measured — 2026-12-06
+LongMemEval_S, 60-question stratified samples, GPT-4o judge (benchmark/LONGMEMEVAL_RESULTS.md):
+baseline 0.483 → **held-out 0.867** (≈0.86 reweighted to the full type mix; ±~9 pts at n=60).
+Next: full 500-question run; multi-session counting/aggregation; preference detail recall.
