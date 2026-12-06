@@ -8,6 +8,8 @@ Tools
   memory_write   save to your memory; with an agent DSID signature it is attributed to that agent
   memory_share   add general knowledge to an agent's collective memory (DSID signature required)
   memory_verify  proof that a memory exists unchanged: Class U/A chain → DSID-P public log
+  rg_ask         message the user's Resonant Genesis assistant (agents, platform, memory, their computer) and get its
+                 reply; the exchange appears in the user's RG chats. It can't approve actions: those wait for the human.
 
 Signed writes (DSID-P, Ed25519): the agent signs canonical JSON
   {"aud": "rg-memory", "content": "sha256:<hex of content>", "iat": <unix ms>, "typ": "rg/memory-write" | "rg/memory-share"}
@@ -34,6 +36,7 @@ from dsid.keys import InvalidDSID, verify_signature
 logger = logging.getLogger("rg-memory-mcp")
 MEM = os.getenv("MEMORY_SERVICE_URL", "http://memory_service:8000").rstrip("/")
 AUTH = os.getenv("AUTH_SERVICE_URL", "http://auth_service:8000").rstrip("/")
+CHAT = os.getenv("CHAT_SERVICE_URL", "http://chat_service:8000").rstrip("/")
 MAX_SKEW_MS = 10 * 60 * 1000
 # Public hostnames this server answers on (DNS-rebinding protection stays on for everything else).
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "api.rg.dev-swat.com,api.resonantgenesis.xyz").split(",") if h.strip()]
@@ -46,7 +49,8 @@ mcp = FastMCP(
         "ResonantGenesis long-term memory. Use memory_query before answering questions about the user's past, "
         "preferences or ongoing work; use memory_write to remember durable facts the user shares. memory_share is "
         "for general, non-personal lessons an agent learned (never names, contact details or secrets). Every memory "
-        "is committed to a tamper-evident chain; memory_verify returns its proof."),
+        "is committed to a tamper-evident chain; memory_verify returns its proof. rg_ask talks to the user's Resonant "
+        "Genesis assistant (agents, platform, their computer) and returns its reply."),
     stateless_http=True,
     json_response=True,
     transport_security=TransportSecuritySettings(
@@ -162,6 +166,28 @@ async def memory_verify(memory_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------- auth + ASGI app
 
 _key_cache: Dict[str, tuple] = {}
+
+
+@mcp.tool()
+async def rg_ask(message: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
+    """Send a message to the user's Resonant Genesis assistant and get its reply (it can manage their agents, search
+    their memory, use the platform, and reach their computer). Pass chat_id from a previous reply to continue the same
+    conversation. Actions that need approval wait for the user in RG; a message from here never counts as their yes."""
+    who = _who()
+    text = (message or "").strip()
+    if not text:
+        return {"error": "empty message"}
+    async with httpx.AsyncClient(timeout=300) as client:
+        r = await client.post(f"{CHAT}/resonant-chat/message",
+                              headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user",
+                                       "x-rg-source": "claude-code"},
+                              json={"message": text[:20000], "chat_id": chat_id})
+    if r.status_code == 402:
+        return {"error": "out of RG credits"}
+    if r.status_code >= 400:
+        return {"error": f"RG returned {r.status_code}: {r.text[:300]}"}
+    d = r.json()
+    return {"reply": (d.get("message") or {}).get("content", ""), "chat_id": d.get("chatId")}
 
 
 async def _verify_key(key: str) -> Optional[Dict[str, str]]:
