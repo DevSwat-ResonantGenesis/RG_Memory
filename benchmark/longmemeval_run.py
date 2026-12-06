@@ -28,6 +28,7 @@ import httpx
 MEM = os.getenv("MEM_URL", "http://localhost:8000")
 OPENAI = "https://api.openai.com/v1/chat/completions"
 LIMIT = int(os.getenv("LIMIT", "20"))
+MAX_CHARS = int(os.getenv("MAX_CHARS", "4000"))  # per memory shown to the answer model
 CONCURRENCY = int(os.getenv("CONCURRENCY", "8"))
 ANSWER_MODEL = os.getenv("ANSWER_MODEL", "gpt-5.4-mini")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gpt-4o")
@@ -38,11 +39,15 @@ def qtype(q):
     return q["question_type"] + ("_abs" if q["question_id"].endswith("_abs") else "")
 
 
-def sample(src, dst, per_type):
+def sample(src, dst, per_type, seed=42, exclude=None):
     """Fixed-seed stratified subset: per_type questions for each of the 6 types; for types with
-    abstention variants, one of them is an abstention question."""
+    abstention variants, one of them is an abstention question. `exclude` = a previous subset file
+    whose questions must not reappear (held-out evaluation)."""
     data = json.load(open(src))
-    rng = random.Random(42)
+    if exclude:
+        used = {q["question_id"] for q in json.load(open(exclude))}
+        data = [q for q in data if q["question_id"] not in used]
+    rng = random.Random(seed)
     by = collections.defaultdict(list)
     for q in data:
         by[qtype(q)].append(q)
@@ -129,11 +134,16 @@ async def retrieve(client, q):
 
 
 ANSWER_SYSTEM = (
-    "You are a personal assistant answering a question about the user's past conversations with you. "
-    "Use ONLY the memories below; each starts with the date it happened [YYYY-MM-DD]. Today is the question date. "
-    "For time questions, reason with those dates (count days/weeks/months between dates when asked). "
-    "If memories conflict, the most recent one is the current truth. If the memories do not contain the answer, "
-    "say you don't know. Answer concisely.")
+    "You are the user's long-term personal assistant. Below are memories from your past conversations with the user; "
+    "each starts with the date it happened [YYYY-MM-DD]. Today is the question date.\n"
+    "Work in two steps. First, under 'Notes:', list every memory detail relevant to the question with its date "
+    "(quote numbers, names and items exactly). Then, under 'Answer:', answer.\n"
+    "- Facts about the user: answer from the notes. If several memories conflict, the most recent one is the current truth.\n"
+    "- Counting or 'how many': count distinct items across ALL memories, listing them in the notes first.\n"
+    "- Time: compute with the dates (days between dates, what happened first, what was 'N days ago' relative to today).\n"
+    "- Requests for advice or recommendations: tailor the answer to the user's remembered preferences, possessions, "
+    "plans and past experiences; do not refuse just because the exact question was never discussed.\n"
+    "- Only if the memories truly lack a fact the question asks for, say you don't know.")
 
 
 def judge_prompt(q, answer):
@@ -179,18 +189,19 @@ async def run():
               mems, info = await retrieve(client, q)
               evidence = set(q.get("answer_session_ids") or [])
               hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
-              ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:1200]}" for m in mems) or "(no memories)"
+              ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:MAX_CHARS]}" for m in mems) or "(no memories)"
               qdate = (iso(q["question_date"]) or q["question_date"])[:10]
               answer = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM,
-                                    f"Question date: {qdate}\n\nMemories:\n{ctx}\n\nQuestion: {q['question']}\nAnswer:")
-              verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, answer), max_tokens=10)
+                                    f"Question date: {qdate}\n\nMemories:\n{ctx}\n\nQuestion: {q['question']}", max_tokens=2500)
+              final = answer.rsplit("Answer:", 1)[-1].strip() if "Answer:" in answer else answer  # grade the answer, not the notes
+              verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, final), max_tokens=10)
               ok = verdict.strip().lower().startswith("yes")
               s = stats[qtype(q)]
               s[0] += ok
               s[1] += 1
               s[2] += bool(hit)
               out.write(json.dumps({"id": q["question_id"], "type": qtype(q), "question": q["question"], "gold": q["answer"],
-                                    "answer": answer, "correct": ok, "evidence_retrieved": hit, **info,
+                                    "answer": final, "notes": answer[:1500], "correct": ok, "evidence_retrieved": hit, **info,
                                     "question_date": qdate,
                                     "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
                                              "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
@@ -211,6 +222,7 @@ async def run():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["sample"]:
-        sample(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        sample(sys.argv[2], sys.argv[3], int(sys.argv[4]), *(int(sys.argv[5]),) if len(sys.argv) > 5 else (),
+               **({"exclude": sys.argv[6]} if len(sys.argv) > 6 else {}))
     else:
         asyncio.run(run())
