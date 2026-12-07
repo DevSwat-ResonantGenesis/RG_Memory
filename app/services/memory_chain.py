@@ -93,9 +93,62 @@ def chain_for(user_id: Optional[str], agent_hash: Optional[str]) -> Optional[tup
 
 
 def commitment(memory_id: str, content_hash: Optional[str], position_hash: Optional[str],
-               chain_class: str, chain_key: str) -> Dict[str, Any]:
-    return {"v": COMMITMENT_VERSION, "memory": str(memory_id), "content": content_hash or "",
-            "position": position_hash or "", "class": chain_class, "chain": chain_key}
+               chain_class: str, chain_key: str, author: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    c = {"v": COMMITMENT_VERSION, "memory": str(memory_id), "content": content_hash or "",
+         "position": position_hash or "", "class": chain_class, "chain": chain_key}
+    if author:
+        # v2: the writer's own DSID-P signature is committed too, so the proof shows who wrote it.
+        c["v"] = 2
+        c["author"] = author
+    return c
+
+
+AUTHOR_KINDS = ("write", "share")
+MAX_AUTHOR_SKEW_MS = 10 * 60 * 1000
+
+
+def author_message(kind: str, raw_content_digest: str, signed_at: int) -> bytes:
+    """What an author signs for a memory write (same as the MCP server's documented format)."""
+    return canonical_json({"aud": "rg-memory", "content": raw_content_digest, "iat": int(signed_at),
+                           "typ": f"rg/memory-{kind}"})
+
+
+def check_author(content: str, metadata: Optional[Dict[str, Any]], *, now_ms: Optional[int] = None
+                 ) -> Optional[Dict[str, Any]]:
+    """Validate a signed write. Returns the author record to commit, None if unsigned; raises ValueError if the
+    signature is present but wrong (a forged attribution must never be stored)."""
+    from ..vendor.dsid.encoding import b64u_decode
+    from ..vendor.dsid.keys import InvalidDSID, verify_signature
+    import time as _time
+    m = metadata or {}
+    dsid, sig, at = m.get("signed_by"), m.get("signature"), m.get("signed_at")
+    if not (dsid or sig or at):
+        return None
+    if not (isinstance(dsid, str) and isinstance(sig, str) and isinstance(at, int)):
+        raise ValueError("signed_by, signature and signed_at must all be given")
+    now = int(_time.time() * 1000) if now_ms is None else now_ms
+    if abs(now - at) > MAX_AUTHOR_SKEW_MS:
+        raise ValueError("signature is older than 10 minutes (or from the future)")
+    kind = "share" if m.get("shared") else "write"
+    digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+    try:
+        ok = verify_signature(dsid, author_message(kind, digest, at), b64u_decode(sig))
+    except (InvalidDSID, ValueError) as e:
+        raise ValueError(f"invalid DSID or signature: {e}") from None
+    if not ok:
+        raise ValueError("signature does not match signed_by and content")
+    return {"dsid": dsid, "kind": kind, "content": digest, "iat": at, "sig": sig}
+
+
+def verify_author(author: Dict[str, Any]) -> bool:
+    """Re-check a committed author signature (needs nothing but the commitment)."""
+    from ..vendor.dsid.encoding import b64u_decode
+    from ..vendor.dsid.keys import verify_signature
+    try:
+        return verify_signature(author["dsid"], author_message(author["kind"], author["content"], author["iat"]),
+                                b64u_decode(author["sig"]))
+    except (KeyError, ValueError, TypeError):
+        return False
 
 
 def leaf_of(commit: Dict[str, Any]) -> bytes:
@@ -110,13 +163,14 @@ def block_hash_of(chain_class: str, chain_key: str, height: int, prev_hash: Opti
 
 
 async def record(session: AsyncSession, *, memory_id, user_id: Optional[str], agent_hash: Optional[str],
-                 content_hash: Optional[str], position_hash: Optional[str]) -> bool:
+                 content_hash: Optional[str], position_hash: Optional[str],
+                 author: Optional[Dict[str, Any]] = None) -> bool:
     """Queue a memory's commitment for the next seal. Idempotent per memory. Returns False if disabled."""
     chain = chain_for(user_id, agent_hash)
     if chain is None:
         return False
     chain_class, chain_key = chain
-    commit = commitment(str(memory_id), content_hash, position_hash, chain_class, chain_key)
+    commit = commitment(str(memory_id), content_hash, position_hash, chain_class, chain_key, author)
     exists = await session.get(MemoryChainEntry, memory_id if isinstance(memory_id, uuid.UUID) else uuid.UUID(str(memory_id)))
     if exists:
         return True
@@ -271,6 +325,8 @@ def verify(p: Dict[str, Any]) -> bool:
                                        [bytes.fromhex(h) for h in r["path"]], bytes.fromhex(r["root"])):
             return False
         receipt = parse_statement(r["receipt"])  # checks the signature against the issuer DSID
+        if c.get("author") is not None and not verify_author(c["author"]):
+            return False
         return receipt["action"]["root"] == "sha256:" + r["root"]
     except (KeyError, ValueError, TypeError):
         return False

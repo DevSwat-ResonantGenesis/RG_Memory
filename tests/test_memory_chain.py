@@ -67,3 +67,51 @@ def test_tampering_is_detected():
         p = copy.deepcopy(good)
         mutate(p)
         assert not mc.verify(p)
+
+
+# ---- signed writes (author signature committed in the chain) -------------------------------------
+
+def _signed(content, kind="write", at=None, key=None):
+    import hashlib, time
+    from app.vendor.dsid import KeyPair
+    from app.vendor.dsid.encoding import b64u_encode
+    key = key or KeyPair.generate()
+    at = at if at is not None else int(time.time() * 1000)
+    digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+    sig = key.sign(mc.author_message(kind, digest, at))
+    meta = {"signed_by": key.dsid, "signature": b64u_encode(sig), "signed_at": at}
+    if kind == "share":
+        meta["shared"] = True
+    return key, meta
+
+
+def test_author_signature_checked_and_committed():
+    key, meta = _signed("Paris is the capital of France")
+    author = mc.check_author("Paris is the capital of France", meta)
+    assert author["dsid"] == key.dsid and mc.verify_author(author)
+    c = mc.commitment("m9", "c9", "p9", *mc.chain_for("user-1", None), author)
+    assert c["v"] == 2 and c["author"]["dsid"] == key.dsid
+    assert mc.check_author("anything", None) is None
+    assert mc.check_author("anything", {"source": "x"}) is None
+
+
+def test_forged_stale_or_swapped_author_rejected():
+    _, meta = _signed("real content")
+    with pytest.raises(ValueError):
+        mc.check_author("different content", meta)          # signature over other content
+    _, share = _signed("lesson", kind="share")
+    share.pop("shared")
+    with pytest.raises(ValueError):
+        mc.check_author("lesson", share)                     # a share signature can't be replayed as a write
+    _, old = _signed("x", at=1_000)
+    with pytest.raises(ValueError):
+        mc.check_author("x", old)                            # older than 10 minutes
+    with pytest.raises(ValueError):
+        mc.check_author("x", {"signed_by": "dsid:zbad"})     # incomplete
+
+
+def test_tampered_author_in_proof_fails():
+    _, meta = _signed("hello")
+    author = mc.check_author("hello", meta)
+    bad = dict(author, dsid=__import__("app.vendor.dsid", fromlist=["KeyPair"]).KeyPair.generate().dsid)
+    assert not mc.verify_author(bad)

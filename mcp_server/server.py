@@ -7,7 +7,8 @@ Tools
   memory_query   recall from your memory (+ an agent's private overlay and collective memory)
   memory_write   save to your memory; with an agent DSID signature it is attributed to that agent
   memory_share   add general knowledge to an agent's collective memory (DSID signature required)
-  memory_verify  proof that a memory exists unchanged: Class U/A chain → DSID-P public log
+  memory_verify  proof that a memory exists unchanged: Class U/A chain → DSID-P public log; for a signed write,
+                 also who wrote it (the author's signature is committed in the chain)
   rg_ask         message the user's Resonant Genesis assistant (agents, platform, memory, their computer) and get its
                  reply; the exchange appears in the user's RG chats. It can't approve actions: those wait for the human.
 
@@ -160,6 +161,8 @@ async def memory_verify(memory_id: str) -> Dict[str, Any]:
             "chain_verified": p.get("verified"), "public_log_verified": log.get("verified"),
             "log_index": log.get("index"), "log": log.get("url"), "log_reason": log.get("reason"),
             "receipt_signer": ((p.get("round") or {}).get("receipt") or {}).get("body", {}).get("iss"),
+            "written_by": (p.get("author") or {}).get("dsid"),
+            "author_signature_verified": (p.get("author") or {}).get("verified"),
             "proof": p}
 
 

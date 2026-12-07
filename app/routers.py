@@ -143,6 +143,13 @@ async def ingest_memory(
     hs_core = encode_core(payload.content, embedding=ingest_embedding, axes=hs_axes)
     core_dict = hs_core.to_dict()
 
+    # A signed write (DSID-P author signature in metadata) is verified here, not only by the caller:
+    # a forged attribution is refused and never stored.
+    try:
+        author = memory_chain.check_author(payload.content or "", payload.metadata)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=f"author signature rejected: {e}")
+
     # Deduplication: skip exact duplicate content for same user
     from .services.memory_deduplication import memory_deduplication
     content_hash = memory_deduplication.compute_content_hash(payload.content)
@@ -317,6 +324,7 @@ async def ingest_memory(
         await memory_chain.record(
             session, memory_id=record.id, user_id=str(user_uuid) if user_uuid else None,
             agent_hash=payload.agent_hash, content_hash=content_hash, position_hash=hs_core.hash(),
+            author=author,
         )
     except Exception as e:
         logger.warning("Memory chain commitment failed for %s: %s", record.id, e)
@@ -1222,6 +1230,10 @@ async def chain_proof(memory_id: str, user_id: Optional[str] = None, session: As
     p = await memory_chain.proof(session, memory_id)
     if p is None:
         raise HTTPException(status_code=404, detail="No chain commitment for this memory")
+    author = (p.get("commitment") or {}).get("author")
+    if author:
+        p["author"] = {"dsid": author.get("dsid"), "kind": author.get("kind"),
+                       "verified": memory_chain.verify_author(author)}
     if "round" in p:
         p["verified"] = memory_chain.verify(p)                 # our chain: leaf → block → round → signed receipt
     if p.get("status") == "published":
