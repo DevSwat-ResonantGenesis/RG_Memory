@@ -60,3 +60,27 @@ needed for a publishable number.
 Published LongMemEval results cited in this repo's research notes (MEMORY_AUDIT_2026.md,
 unverified here): OMEGA 95.4%, Hindsight 91.4%, Mem0 roughly 49–66%. These used larger answer
 models. RG's held-out ≈0.86 uses a mini answer model, top-20 retrieval and no fact enrichment.
+
+## Full run: all 500 questions (2026-12-06)
+
+answer = gpt-5.4-mini, judge = gpt-4o, top-K = 20, no enrichment, 2407 s.
+
+| Type | Accuracy | Evidence recall |
+|---|---|---|
+| single-session-user | 62/64 = 0.969 | 63/64 |
+| single-session-assistant | 53/56 = 0.946 | 56/56 |
+| knowledge-update | 67/72 = 0.931 | 72/72 |
+| single-session-preference | 25/30 = 0.833 | 29/30 |
+| multi-session | 81/121 = 0.669 | 120/121 |
+| temporal-reasoning | 85/127 = 0.669 | 125/127 |
+| abstention (all `_abs`) | 24/30 = 0.800 | 29/30 |
+| **Overall** | **397/500 = 0.794** | 494/500 |
+
+Retrieval is nearly saturated (the evidence is in the top 20 for 494 of 500 questions). The remaining errors are in
+answering: counting across sessions, date arithmetic, and saying "I don't know" after a fact was updated
+(knowledge-update_abs 2/6).
+
+## Held-out 60, with fact enrichment (2026-12-06)
+
+Same settings, enrich = True, 4537 s: **53/60 = 0.883** (previous held-out run: 0.867). Enrichment roughly doubles
+ingest time; its gain is within noise on 60 questions, so it stays off by default until a larger run shows more.
