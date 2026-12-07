@@ -23,6 +23,9 @@ Env (run):
   ENRICH         "1" turn fact extraction on at ingest and wait for the facts to settle before retrieving
   USER_SALT      namespace for benchmark user ids (use a different one per configuration, e.g. "enrich-")
   CLEANUP        "1" delete each question's benchmark user from the memory DB after grading (keeps the DB small)
+  PAIRED         "1" answer every question twice from the same retrieval: the baseline answerer and the v2 answerer
+                 (memories in date order with weekdays, top-40 for counting/time questions, a step-by-step procedure,
+                 ANSWER_REASONING effort). Both are graded, so the comparison is paired and retrieval noise cancels.
 
 Run against the isolated `memory_bench` service (separate database), never the production memory service.
 """
@@ -42,6 +45,9 @@ OUT = os.getenv("OUT", "/tmp/lme_results.jsonl")
 ENRICH = os.getenv("ENRICH", "0") == "1"
 USER_SALT = os.getenv("USER_SALT", "")
 CLEANUP = os.getenv("CLEANUP", "0") == "1"
+PAIRED = os.getenv("PAIRED", "0") == "1"
+AGG_LIMIT = int(os.getenv("AGG_LIMIT", "40"))
+ANSWER_REASONING = os.getenv("ANSWER_REASONING", "medium")
 USER_TABLES = ("memory_facts", "memory_anchors", "memory_chunks", "memory_edges", "memory_embeddings", "memory_records")
 
 
@@ -115,10 +121,12 @@ def iso(d):
         return None
 
 
-async def openai(client, model, system, user, max_tokens=400):
+async def openai(client, model, system, user, max_tokens=400, reasoning=None):
     key = os.environ["OPENAI_API_KEY"]
     body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_completion_tokens": max_tokens}
+    if reasoning:
+        body["reasoning_effort"] = reasoning
     for attempt in range(4):
         try:
             r = await client.post(OPENAI, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=90)
@@ -165,10 +173,10 @@ async def ingest(client, q):
     return n
 
 
-async def retrieve(client, q):
+async def retrieve(client, q, limit=None):
     user = bench_user(q["question_id"])
     r = await client.post(f"{MEM}/memory/hash-sphere/extract", json={
-        "user_id": user, "org_id": user, "query": q["question"], "limit": LIMIT, "min_score": 0.0,
+        "user_id": user, "org_id": user, "query": q["question"], "limit": limit or LIMIT, "min_score": 0.0,
         "as_of": iso(q["question_date"])}, timeout=120)
     if r.status_code != 200:
         return [], {}
@@ -187,6 +195,42 @@ ANSWER_SYSTEM = (
     "- Requests for advice or recommendations: tailor the answer to the user's remembered preferences, possessions, "
     "plans and past experiences; do not refuse just because the exact question was never discussed.\n"
     "- Only if the memories truly lack a fact the question asks for, say you don't know.")
+
+
+AGGREGATE = __import__("re").compile(
+    r"\b(how many|how much|total|in total|altogether|combined|number of|times|count|all the|list|each|every|"
+    r"how long|days|weeks|months|years|ago|before|after|first|last|earliest|latest|order|when|since|until|between)\b", 2)
+
+ANSWER_SYSTEM_V2 = (
+    "You are the user's long-term personal assistant. Below are memories from your past conversations with the user, "
+    "in date order; each starts with [YYYY-MM-DD Weekday]. 'Today' is the question date.\n"
+    "Work in two steps. Under 'Notes:', gather the evidence; under 'Answer:', give the answer.\n"
+    "Procedure for the notes:\n"
+    "1. List every memory detail relevant to the question with its date. Quote names, numbers and items exactly.\n"
+    "2. Resolve relative time in a memory against THAT memory's date ('yesterday' in a 2023-05-20 memory = 2023-05-19; "
+    "'last month', 'next Friday' likewise), and write the resolved date.\n"
+    "3. Counting / totals: make a numbered list of DISTINCT items across all memories (merge mentions of the same item, "
+    "keep different ones even if similar), then count the list. For sums, write the arithmetic.\n"
+    "4. Durations and order: write the two dates and compute the difference step by step; for 'which first', compare dates.\n"
+    "5. Changing facts: if memories disagree, the latest-dated one is the current truth; say what it replaced.\n"
+    "Answer rules:\n"
+    "- Give the result plainly (the number, the date, the item), then one short line of justification.\n"
+    "- Advice or recommendations: tailor them to the user's remembered preferences, possessions, plans and experiences.\n"
+    "- If the memories do not contain what the question asks (for example a detail about something that was never "
+    "mentioned), say you don't know, and mention what you do know that is closest.")
+
+
+def _weekday(d):
+    try:
+        return datetime.strptime(d[:10], "%Y-%m-%d").strftime("%A")
+    except Exception:
+        return ""
+
+
+def context_v2(mems):
+    ordered = sorted(mems, key=lambda m: (m.get("timestamp") or ""))
+    return "\n".join(f"- [{(m.get('timestamp') or '')[:10]} {_weekday(m.get('timestamp') or '')}] "
+                     f"{m.get('content', '')[:MAX_CHARS]}" for m in ordered) or "(no memories)"
 
 
 def judge_prompt(q, answer):
@@ -221,6 +265,7 @@ async def run():
     qs = json.load(open(os.environ["LME"]))
     do_ingest = os.getenv("INGEST", "1") == "1"
     stats = collections.defaultdict(lambda: [0, 0, 0])  # type -> [correct, total, recall_hits]
+    stats2 = collections.defaultdict(lambda: [0, 0])    # PAIRED: type -> [correct_v2, total]
     t0 = time.time()
     done = set()
     if os.path.exists(OUT):
@@ -231,6 +276,9 @@ async def run():
             st[0] += bool(r["correct"])
             st[1] += 1
             st[2] += bool(r.get("evidence_retrieved"))
+            if "correct_v2" in r:
+                stats2[r["type"]][0] += bool(r["correct_v2"])
+                stats2[r["type"]][1] += 1
         print(f"resuming: {len(done)} questions already graded in {OUT}", flush=True)
     with open(OUT, "a") as out:
       async with httpx.AsyncClient() as client:
@@ -242,7 +290,9 @@ async def run():
                   facts = await wait_for_facts(bench_user(q["question_id"])) if ENRICH else None
                   print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns"
                         f"{f', {facts} facts' if ENRICH else ''} ({time.time() - t0:.0f}s elapsed)", flush=True)
-              mems, info = await retrieve(client, q)
+              aggregate = bool(AGGREGATE.search(q["question"]))
+              mems_all, info = await retrieve(client, q, limit=max(LIMIT, AGG_LIMIT) if PAIRED else LIMIT)
+              mems = mems_all[:LIMIT]
               evidence = set(q.get("answer_session_ids") or [])
               hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
               ctx = "\n".join(f"- [{(m.get('timestamp') or '')[:10]}] {m.get('content', '')[:MAX_CHARS]}" for m in mems) or "(no memories)"
@@ -252,19 +302,37 @@ async def run():
               final = answer.rsplit("Answer:", 1)[-1].strip() if "Answer:" in answer else answer  # grade the answer, not the notes
               verdict = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, final), max_tokens=10)
               ok = verdict.strip().lower().startswith("yes")
+              v2 = {}
+              if PAIRED:
+                  mems2 = mems_all if aggregate else mems
+                  qd = f"{qdate} ({_weekday(qdate)})"
+                  answer2 = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM_V2,
+                                         f"Question date (today): {qd}\n\nMemories:\n{context_v2(mems2)}\n\nQuestion: {q['question']}",
+                                         max_tokens=6000, reasoning=ANSWER_REASONING)
+                  if answer2.startswith("[llm error 400"):   # model without reasoning_effort
+                      answer2 = await openai(client, ANSWER_MODEL, ANSWER_SYSTEM_V2,
+                                             f"Question date (today): {qd}\n\nMemories:\n{context_v2(mems2)}\n\nQuestion: {q['question']}",
+                                             max_tokens=6000)
+                  final2 = answer2.rsplit("Answer:", 1)[-1].strip() if "Answer:" in answer2 else answer2
+                  verdict2 = await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, final2), max_tokens=10)
+                  ok2 = verdict2.strip().lower().startswith("yes")
+                  hit2 = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems2) if evidence else None
+                  v2 = {"answer_v2": final2, "correct_v2": ok2, "evidence_v2": hit2, "aggregate": aggregate}
+                  stats2[qtype(q)][0] += ok2
+                  stats2[qtype(q)][1] += 1
               s = stats[qtype(q)]
               s[0] += ok
               s[1] += 1
               s[2] += bool(hit)
               out.write(json.dumps({"id": q["question_id"], "type": qtype(q), "question": q["question"], "gold": q["answer"],
-                                    "answer": final, "notes": answer[:1500], "correct": ok, "evidence_retrieved": hit, **info,
+                                    "answer": final, "notes": answer[:1500], "correct": ok, "evidence_retrieved": hit, **info, **v2,
                                     "question_date": qdate,
                                     "top": [{"date": (m.get("timestamp") or "")[:10], "session": (m.get("metadata") or {}).get("session_id"),
                                              "text": (m.get("content") or "")[:200]} for m in mems[:8]]}) + "\n")
               out.flush()
               if CLEANUP:
                   await purge_user(bench_user(q["question_id"]))
-              print(f"    {'CORRECT' if ok else 'WRONG  '} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
+              print(f"    {'CORRECT' if ok else 'WRONG  '}{(' v2=' + ('ok' if v2['correct_v2'] else 'no')) if v2 else ''} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
                     f"| {q['question'][:70]}", flush=True)
 
     print("\n===== LongMemEval (RG_Memory) =====")
@@ -275,6 +343,15 @@ async def run():
         tt += n
         print(f"  {t:28s} {c}/{n} = {c / n:.3f}   evidence recall {h}/{n}")
     print(f"  {'OVERALL':28s} {tc}/{tt} = {tc / tt:.3f}")
+    if stats2:
+        print("\n===== v2 answerer (same retrieval, paired) =====")
+        c2 = n2 = 0
+        for t in sorted(stats2):
+            c, n = stats2[t]
+            c2 += c
+            n2 += n
+            print(f"  {t:28s} {c}/{n} = {c / n:.3f}   (baseline {stats[t][0]}/{stats[t][1]})")
+        print(f"  {'OVERALL v2':28s} {c2}/{n2} = {c2 / n2:.3f}   reasoning={ANSWER_REASONING} agg-K={AGG_LIMIT}")
     print(f"  answer={ANSWER_MODEL} judge={JUDGE_MODEL} top-K={LIMIT} enrich={ENRICH}  ({time.time() - t0:.0f}s)")
 
 
