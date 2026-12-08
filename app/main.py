@@ -178,6 +178,8 @@ from .hash_sphere_routes import hash_sphere_router, public_router
 from .rag_routes import rag_router
 from .agent_memory_routes import agent_memory_router
 app.include_router(visualizer_router)
+from .map_routes import router as map_router  # noqa: E402
+app.include_router(map_router)
 app.include_router(memory_router)
 app.include_router(hash_sphere_router)
 app.include_router(public_router)
