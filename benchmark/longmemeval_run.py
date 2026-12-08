@@ -46,6 +46,10 @@ ENRICH = os.getenv("ENRICH", "0") == "1"
 USER_SALT = os.getenv("USER_SALT", "")
 CLEANUP = os.getenv("CLEANUP", "0") == "1"
 PAIRED = os.getenv("PAIRED", "0") == "1"
+# CHAT_VARIANTS: also answer the way RG chat does in production (app/assistant/tools.recall + prompt.build_instructions):
+# memories oldest first with weekdays, K memories (2K for counting/time questions), the chat's memory rules, normal-length
+# answers, no reasoning flag. "chat8" = production K=8/16; "chat20" = the same with K=20/40.
+CHAT_VARIANTS = [v for v in os.getenv("CHAT_VARIANTS", "").split(",") if v]
 AGG_LIMIT = int(os.getenv("AGG_LIMIT", "40"))
 ANSWER_REASONING = os.getenv("ANSWER_REASONING", "medium")
 USER_TABLES = ("memory_facts", "memory_anchors", "memory_chunks", "memory_edges", "memory_embeddings", "memory_records")
@@ -220,6 +224,17 @@ ANSWER_SYSTEM_V2 = (
     "mentioned), say you don't know, and mention what you do know that is closest.")
 
 
+CHAT_SYSTEM = (
+    "You are the user's personal assistant on Resonant Genesis. Answer the user's question.\n"
+    "MEMORIES below are from this user's earlier conversations, oldest first; [date] = when it was said. "
+    "Use them naturally when relevant (preferences, possessions, plans, people, constraints). If memories conflict, "
+    "the most recent is the current truth.\n"
+    "When a question needs these: read 'yesterday', 'last week' and similar relative to the memory's own date; for "
+    "'how many' or totals, count distinct items across all memories (merge repeats); for 'how long ago' or 'which came "
+    "first', work from the dates. Think it through, then answer briefly. If the memories don't contain the answer, say "
+    "you don't know.")
+
+
 def _weekday(d):
     try:
         return datetime.strptime(d[:10], "%Y-%m-%d").strftime("%A")
@@ -266,6 +281,7 @@ async def run():
     do_ingest = os.getenv("INGEST", "1") == "1"
     stats = collections.defaultdict(lambda: [0, 0, 0])  # type -> [correct, total, recall_hits]
     stats2 = collections.defaultdict(lambda: [0, 0])    # PAIRED: type -> [correct_v2, total]
+    stats_v = {v: collections.defaultdict(lambda: [0, 0]) for v in CHAT_VARIANTS}
     t0 = time.time()
     done = set()
     if os.path.exists(OUT):
@@ -276,6 +292,10 @@ async def run():
             st[0] += bool(r["correct"])
             st[1] += 1
             st[2] += bool(r.get("evidence_retrieved"))
+            for v in CHAT_VARIANTS:
+                if f"correct_{v}" in r:
+                    stats_v[v][r["type"]][0] += bool(r[f"correct_{v}"])
+                    stats_v[v][r["type"]][1] += 1
             if "correct_v2" in r:
                 stats2[r["type"]][0] += bool(r["correct_v2"])
                 stats2[r["type"]][1] += 1
@@ -291,7 +311,7 @@ async def run():
                   print(f"[{i}/{len(qs)}] {q['question_id']} ({qtype(q)}): ingested {n} turns"
                         f"{f', {facts} facts' if ENRICH else ''} ({time.time() - t0:.0f}s elapsed)", flush=True)
               aggregate = bool(AGGREGATE.search(q["question"]))
-              mems_all, info = await retrieve(client, q, limit=max(LIMIT, AGG_LIMIT) if PAIRED else LIMIT)
+              mems_all, info = await retrieve(client, q, limit=max(LIMIT, AGG_LIMIT) if (PAIRED or CHAT_VARIANTS) else LIMIT)
               mems = mems_all[:LIMIT]
               evidence = set(q.get("answer_session_ids") or [])
               hit = any(((m.get("metadata") or {}).get("session_id") in evidence) for m in mems) if evidence else None
@@ -320,6 +340,22 @@ async def run():
                   v2 = {"answer_v2": final2, "correct_v2": ok2, "evidence_v2": hit2, "aggregate": aggregate}
                   stats2[qtype(q)][0] += ok2
                   stats2[qtype(q)][1] += 1
+              for variant in CHAT_VARIANTS:
+                  base_k = 8 if variant == "chat8" else 20
+                  k = base_k * 2 if aggregate else base_k
+                  mv = mems_all[:k]
+                  mem_lines = "\n".join(f"- [{(m.get('timestamp') or '')[:10]} {_weekday(m.get('timestamp') or '')[:3]}] "
+                                         f"{(m.get('content') or '')[:800]}"
+                                         for m in sorted(mv, key=lambda m: m.get("timestamp") or ""))
+                  qd = f"{qdate} ({_weekday(qdate)})"
+                  ans = await openai(client, ANSWER_MODEL, CHAT_SYSTEM + f"\n\nNOW: {qd}\n\nMEMORIES:\n{mem_lines or '(none)'}",
+                                     q["question"], max_tokens=4000)
+                  okv = (await openai(client, JUDGE_MODEL, "You are a careful grader.", judge_prompt(q, ans),
+                                      max_tokens=10)).strip().lower().startswith("yes")
+                  v2[f"correct_{variant}"] = okv
+                  v2[f"answer_{variant}"] = ans[:1500]
+                  stats_v[variant][qtype(q)][0] += okv
+                  stats_v[variant][qtype(q)][1] += 1
               s = stats[qtype(q)]
               s[0] += ok
               s[1] += 1
@@ -332,7 +368,7 @@ async def run():
               out.flush()
               if CLEANUP:
                   await purge_user(bench_user(q["question_id"]))
-              print(f"    {'CORRECT' if ok else 'WRONG  '}{(' v2=' + ('ok' if v2['correct_v2'] else 'no')) if v2 else ''} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
+              print(f"    {'CORRECT' if ok else 'WRONG  '}{(' v2=' + ('ok' if v2['correct_v2'] else 'no')) if 'correct_v2' in v2 else ''}{''.join(f' {v}=' + ('ok' if v2[f'correct_{v}'] else 'no') for v in CHAT_VARIANTS)} recall={'hit' if hit else ('miss' if hit is False else 'n/a')} "
                     f"| {q['question'][:70]}", flush=True)
 
     print("\n===== LongMemEval (RG_Memory) =====")
@@ -352,6 +388,16 @@ async def run():
             n2 += n
             print(f"  {t:28s} {c}/{n} = {c / n:.3f}   (baseline {stats[t][0]}/{stats[t][1]})")
         print(f"  {'OVERALL v2':28s} {c2}/{n2} = {c2 / n2:.3f}   reasoning={ANSWER_REASONING} agg-K={AGG_LIMIT}")
+    for v in CHAT_VARIANTS:
+        print(f"\n===== {v} (RG chat production answering) =====")
+        cv = nv = 0
+        for t in sorted(stats_v[v]):
+            c, n = stats_v[v][t]
+            cv += c
+            nv += n
+            print(f"  {t:28s} {c}/{n} = {c / n:.3f}   (baseline {stats[t][0]}/{stats[t][1]})")
+        if nv:
+            print(f"  {'OVERALL ' + v:28s} {cv}/{nv} = {cv / nv:.3f}")
     print(f"  answer={ANSWER_MODEL} judge={JUDGE_MODEL} top-K={LIMIT} enrich={ENRICH}  ({time.time() - t0:.0f}s)")
 
 
