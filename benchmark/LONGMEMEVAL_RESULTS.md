@@ -84,3 +84,22 @@ answering: counting across sessions, date arithmetic, and saying "I don't know" 
 
 Same settings, enrich = True, 4537 s: **53/60 = 0.883** (previous held-out run: 0.867). Enrichment roughly doubles
 ingest time; its gain is within noise on 60 questions, so it stays off by default until a larger run shows more.
+
+## Paired answerer comparison, all 500 (2026-12-07)
+
+Same retrieval per question, two answerers, both graded by gpt-4o. v2 = memories in date order with weekdays,
+top-40 for counting/time questions, a step-by-step procedure, reasoning_effort=medium.
+
+| Type | Baseline | v2 |
+|---|---|---|
+| temporal-reasoning | 90/127 | **103/127** |
+| multi-session | 77/121 | **85/121** |
+| knowledge-update (+abs) | 68/78 | **72/78** |
+| single-session-user / assistant | 114/120 | **116/120** |
+| single-session-preference | **24/30** | 20/30 |
+| multi-session_abs | **10/12** | 8/12 |
+| **Overall** | 394/500 = 0.788 | **415/500 = 0.830** |
+
+v2 fixed 44 questions and broke 23 (McNemar z = 2.57, p ≈ 0.01). The losses on preference questions come from v2's
+"answer plainly in one line" rule, so chat (RG_Chat `app/assistant`) adopted only date-ordered recall with weekdays,
+wider recall for counting/time questions and the counting/date rules.
