@@ -184,6 +184,8 @@ from .vault_routes import router as vault_router
 app.include_router(vault_router)
 from .facts_routes import router as facts_router
 app.include_router(facts_router)
+from .keychain_routes import router as keychain_router  # noqa: E402
+app.include_router(keychain_router)
 app.include_router(memory_router)
 app.include_router(hash_sphere_router)
 app.include_router(public_router)
@@ -319,5 +321,7 @@ async def _start_chain_sealer() -> None:
     import asyncio as _aio
     from .memory_caretaker import loop as _caretaker_loop
     _aio.ensure_future(_caretaker_loop())   # tidies each active user's memory once a day
+    from .keychain_routes import sweep_loop as _keychain_sweep
+    _aio.ensure_future(_keychain_sweep())   # ends expired keychain access and open windows, and logs it
     global _chain_task
     _chain_task = _asyncio.create_task(_chain_sealer())
