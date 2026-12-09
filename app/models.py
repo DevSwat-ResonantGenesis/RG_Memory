@@ -120,7 +120,13 @@ class MemoryFact(Base):
     value = Column(Text, nullable=True)            # object, e.g. "Louie"
     confidence = Column(Float, default=0.5)
 
-    status = Column(String(16), default="active", index=True)  # active | superseded
+    status = Column(String(16), default="active", index=True)  # active | superseded | unconfirmed | rejected
+    # Time: when the fact was SAID (the message's time) vs when it is TRUE in the world (from the words, e.g. "since
+    # March", "until 2023"). A fact replaced by a newer one gets valid_to = the newer one's valid_from (or said_at).
+    said_at = Column(DateTime(timezone=True), nullable=True)
+    valid_from = Column(DateTime(timezone=True), nullable=True)
+    valid_to = Column(DateTime(timezone=True), nullable=True)
+    source_quote = Column(Text, nullable=True)   # the exact words the fact comes from (checked against the message)
     superseded_by = Column(UUID(as_uuid=True), nullable=True)   # fact that replaced this
 
     fact_hash = Column(String(64), index=True, nullable=True)   # dedup key

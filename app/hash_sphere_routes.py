@@ -51,6 +51,19 @@ public_router = APIRouter(prefix="/public", tags=["public"])
 _FACT_WORD = _re.compile(r"[A-Za-z0-9]{2,}")
 
 
+def _fact_with_time(f) -> str:
+    """A fact as recall shows it: with when it was true and whether it still is."""
+    d = lambda x: x.date().isoformat() if x else None
+    parts = []
+    if f.valid_from or f.valid_to:
+        parts.append(f"true {('from ' + d(f.valid_from)) if f.valid_from else ''}{(' until ' + d(f.valid_to)) if f.valid_to else ''}".replace("true  until", "true until"))
+    if f.status == "superseded":
+        parts.append("no longer current" + (f" since {d(f.valid_to)}" if f.valid_to and not f.valid_from else ""))
+    if f.said_at:
+        parts.append(f"said {d(f.said_at)}")
+    return f.fact + (f" ({'; '.join(parts)})" if parts else "")
+
+
 def _fact_tsquery(query: str) -> Optional[str]:
     """OR-query of the question's words for Postgres full text (english config drops stopwords)."""
     words = list(dict.fromkeys(w.lower() for w in _FACT_WORD.findall(query or "")))[:24]
@@ -600,7 +613,7 @@ async def extract_hash_sphere_memories(
                 frows = await session.execute(
                     select(MemoryFact).where(
                         MemoryFact.user_id == user_uuid,
-                        MemoryFact.status == "active",
+                        MemoryFact.status.in_(["active", "superseded"]),   # past values answer "as of" questions
                         tsv.op("@@")(q),
                         *([or_(MemoryFact.agent_hash.is_(None), MemoryFact.agent_hash == request_agent)]
                           if request_agent else []),
@@ -617,7 +630,7 @@ async def extract_hash_sphere_memories(
                     continue
                 all_memories[fid] = {
                     "id": fid,
-                    "content": f.fact,
+                    "content": _fact_with_time(f),
                     "type": "fact",
                     "hash": f.fact_hash,
                     "rag_score": 0.0,

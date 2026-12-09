@@ -4,6 +4,7 @@ import uuid
 import math
 import logging
 from typing import Any, Dict, List, Optional
+from datetime import datetime as _dt, timezone as _tz
 from datetime import datetime, timezone
 
 import httpx
@@ -46,17 +47,33 @@ BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8
 router = APIRouter(prefix="/memory", tags=["memory"])
 
 
+async def _context_before(session, user_uuid, chat_uuid, before) -> List[str]:
+    """The few messages before this one in the same conversation (to resolve 'it', 'yes', 'that one')."""
+    if not (user_uuid and chat_uuid):
+        return []
+    from .services.memory_encryption import decrypt_memory_content
+    stmt = select(MemoryRecord.content).where(MemoryRecord.user_id == user_uuid, MemoryRecord.chat_id == chat_uuid)
+    if before is not None:
+        stmt = stmt.where(MemoryRecord.created_at < before)
+    rows = (await session.execute(stmt.order_by(MemoryRecord.created_at.desc()).limit(4))).scalars().all()
+    return [decrypt_memory_content(r) for r in reversed(rows) if r]
+
+
 async def _extract_facts_task(
     content: str,
     memory_id: Optional[uuid.UUID],
     user_uuid: Optional[uuid.UUID],
     org_uuid: Optional[uuid.UUID],
     agent_hash: Optional[str],
+    chat_uuid: Optional[uuid.UUID] = None,
+    said_at=None,
 ) -> None:
-    """Background task: extract atomic facts from content and store them with
-    contradiction detection. Best-effort — opens its own session and never raises."""
+    """Background task: extract atomic facts (with the conversation as context and the message's date), check them
+    against the words, and store them with time ranges and contradiction handling. Never raises."""
     try:
-        facts = await fact_extraction_service.extract(content)
+        async with async_session() as ctx_session:
+            context = await _context_before(ctx_session, user_uuid, chat_uuid, said_at)
+        facts = await fact_extraction_service.extract(content, context=context, said_at=said_at)
         if not facts:
             return
         async with async_session() as fact_session:
@@ -67,6 +84,7 @@ async def _extract_facts_task(
                 user_id=user_uuid,
                 org_id=org_uuid,
                 agent_hash=agent_hash,
+                said_at=said_at,
             )
         if stored:
             logger.info("Extracted and stored %d fact(s) from memory %s", stored, memory_id)
@@ -316,6 +334,8 @@ async def ingest_memory(
             user_uuid,
             org_uuid,
             payload.agent_hash,
+            chat_uuid,
+            _dt.now(_tz.utc),
         )
 
     # RFC-0002 Wave 4: commit this memory to its chain (Class U: user, Class A: agent's shared memory).

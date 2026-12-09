@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # Crystallization: how far a corroborated fact's confidence moves toward 1.0
 # on each repeat observation (asymptotic — a fact hardens but never exceeds 1.0).
 CRYSTAL_STEP = 0.34
+CONFIRM_AT = 0.6     # below this a new fact waits for the user's confirmation (not used in answers)
 
 from ..config import settings
 from ..models import MemoryFact
@@ -41,26 +42,60 @@ logger = logging.getLogger(__name__)
 
 
 _SYSTEM_PROMPT = (
-    "You extract durable, atomic facts about the user and their world from a "
-    "message. Return ONLY a compact JSON array. Each item has keys: entity "
-    "(the subject, e.g. 'user', a person, a project), attribute (a short "
-    "predicate), value (the object), fact (a short natural-language statement), "
-    "confidence (0-1).\n"
-    "RULES for the attribute name so facts can be compared over time:\n"
-    "- Use a canonical, lowercase, singular noun (e.g. 'name', 'location', "
-    "'occupation', 'employer', 'goal', 'preference').\n"
-    "- NEVER prefix with current_/previous_/former_/new_ — always use the base "
-    "attribute (e.g. 'location', not 'current_location').\n"
-    "- Record only the CURRENT state. If the message says the user changed X, "
-    "emit ONE fact with the new value for attribute X; do not emit the old value.\n"
-    "Extract only stable, reusable facts — NOT questions, greetings, chit-chat, "
-    "or transient state. If there are no durable facts, return []."
+    "You extract durable, atomic facts about the user and their world from the NEW message of a conversation. "
+    "Earlier messages are given only as context (to resolve 'it', 'that one', 'yes'); extract facts stated or confirmed "
+    "in the NEW message. Return ONLY a compact JSON array. Each item has keys:\n"
+    "  entity (the subject: 'user', a person, a company, a project), attribute (a short predicate), value (the object),\n"
+    "  fact (a short natural-language statement), confidence (0-1),\n"
+    "  quote (the EXACT words from the new message, or the context it confirms, that state this fact - copied verbatim),\n"
+    "  valid_from and valid_to (ISO dates YYYY-MM-DD when the fact is TRUE in the world, from the words: 'since March',\n"
+    "  'from 2019 to 2023', 'until last year', 'moved last week'; resolve relative dates against the message date;\n"
+    "  null when not stated).\n"
+    "RULES for attribute names so facts can be compared over time:\n"
+    "- canonical, lowercase, singular noun (name, location, occupation, employer, goal, preference, company, phone, address).\n"
+    "- NEVER prefix with current_/previous_/former_/new_; use the base attribute.\n"
+    "- A past state with dates is still a fact (e.g. location=Kyiv valid_from 2019 valid_to 2023).\n"
+    "Extract only stable, reusable facts, not questions, greetings, chit-chat or transient state. If none, return []."
 )
 
 
 def _fact_hash(user_id: Optional[str], entity: str, attribute: str, value: str) -> str:
     key = f"{user_id or ''}|{(entity or '').lower()}|{(attribute or '').lower()}|{(value or '').lower()}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _date(v: Any) -> Optional[datetime]:
+    if not v or str(v).lower() in ("null", "none", ""):
+        return None
+    try:
+        d = datetime.fromisoformat(str(v)[:10])
+        return d.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _norm(t: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s@.+-]", " ", (t or "").lower())).strip()
+
+
+def verify(facts: List[Dict[str, Any]], content: str, context: str = "") -> List[Dict[str, Any]]:
+    """Keep only facts the words support: the quote must really be in the message (or the context it confirms), and
+    the value must appear in the quote or the message. Unsupported facts are dropped (no invented facts)."""
+    hay = _norm(content + " " + context)
+    out = []
+    for f in facts:
+        q = _norm(f.get("quote") or "")
+        if not q or q not in hay:
+            # tolerate small quote edits: most of its words present in order-insensitive form
+            words = [w for w in q.split() if len(w) > 2]
+            if not words or sum(w in hay.split() for w in words) / len(words) < 0.8:
+                continue
+        v = _norm(f.get("value") or "")
+        vwords = [w for w in v.split() if len(w) > 2]
+        if vwords and sum(w in hay for w in vwords) / len(vwords) < 0.5:
+            continue
+        out.append(f)
+    return out
 
 
 def _parse_facts(raw: str) -> List[Dict[str, Any]]:
@@ -101,6 +136,9 @@ def _parse_facts(raw: str) -> List[Dict[str, Any]]:
             "value": value,
             "fact": fact_text,
             "confidence": confidence,
+            "quote": str(item.get("quote") or "").strip()[:500],
+            "valid_from": _date(item.get("valid_from")),
+            "valid_to": _date(item.get("valid_to")),
         })
     return facts
 
@@ -110,15 +148,21 @@ class FactExtractionService:
         self.llm_url = settings.LLM_SERVICE_URL
         self.model = settings.FACT_EXTRACTION_MODEL or None
 
-    async def extract(self, content: str) -> List[Dict[str, Any]]:
-        """Call the LLM to extract facts. Returns [] on any failure."""
+    async def extract(self, content: str, context: Optional[List[str]] = None,
+                      said_at: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """Extract facts from a message, with the conversation before it as context; checked against the words.
+        Returns [] on any failure."""
+        ctx_text = "\n".join(f"- {c[:600]}" for c in (context or [])[-4:])
+        when = (said_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+        user_msg = (f"Message date: {when}\n" + (f"Earlier in the conversation (context only):\n{ctx_text}\n" if ctx_text else "")
+                    + f"NEW message:\n{content[:6000]}")
         payload: Dict[str, Any] = {
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": content},
+                {"role": "user", "content": user_msg},
             ],
             "temperature": 0.1,
-            "max_tokens": 512,
+            "max_tokens": 900,
         }
         if self.model:
             payload["model"] = self.model
@@ -133,7 +177,7 @@ class FactExtractionService:
             if not choices:
                 return []
             raw = (choices[0].get("message") or {}).get("content") or ""
-            return _parse_facts(raw)
+            return verify(_parse_facts(raw), content, ctx_text)
         except Exception as e:  # network / parse / timeout — never propagate
             logger.warning("Fact extraction failed: %s", e)
             return []
@@ -147,11 +191,15 @@ class FactExtractionService:
         user_id: Optional[uuid.UUID],
         org_id: Optional[uuid.UUID],
         agent_hash: Optional[str] = None,
+        said_at: Optional[datetime] = None,
     ) -> int:
         """Persist facts with dedup + contradiction detection. Returns count stored."""
         stored = 0
+        said = said_at or datetime.now(timezone.utc)
         for f in facts:
             entity, attribute, value = f["entity"], f["attribute"], f["value"]
+            # A past state ("lived in Kyiv until 2023") is history, not the current value: keep it, don't supersede.
+            historical = bool(f.get("valid_to")) and f["valid_to"] < said
             fhash = _fact_hash(str(user_id) if user_id else None, entity, attribute, value)
 
             # Crystallization: same triple already present and active → don't
@@ -161,7 +209,7 @@ class FactExtractionService:
             existing = await session.execute(
                 select(MemoryFact).where(
                     MemoryFact.fact_hash == fhash,
-                    MemoryFact.status == "active",
+                    MemoryFact.status.in_(["active", "unconfirmed"]),
                 ).limit(1)
             )
             prior = existing.scalar_one_or_none()
@@ -176,6 +224,10 @@ class FactExtractionService:
                 meta["corroboration_count"] = int(meta.get("corroboration_count", 1)) + 1
                 meta["last_corroborated"] = datetime.now(timezone.utc).isoformat()
                 prior.extra_metadata = meta  # reassign so ORM detects JSON change
+                if prior.status == "unconfirmed" and prior.confidence >= CONFIRM_AT:
+                    prior.status = "active"          # said again: confirmed by repetition
+                prior.valid_from = prior.valid_from or f.get("valid_from")
+                prior.valid_to = prior.valid_to or f.get("valid_to")
                 stored += 1
                 continue
 
@@ -189,26 +241,35 @@ class FactExtractionService:
                 attribute=attribute or None,
                 value=value or None,
                 confidence=f["confidence"],
-                status="active",
+                status="active" if f["confidence"] >= CONFIRM_AT else "unconfirmed",
                 fact_hash=fhash,
+                said_at=said,
+                valid_from=f.get("valid_from"),
+                valid_to=f.get("valid_to"),
+                source_quote=(f.get("quote") or None),
             )
             session.add(new_fact)
             await session.flush()  # get new_fact.id for superseding link
 
             # Contradiction detection: supersede older active facts about the same
             # (user, entity, attribute) that assert a DIFFERENT value.
-            if user_id and entity and attribute:
-                await session.execute(
-                    update(MemoryFact)
-                    .where(
-                        MemoryFact.user_id == user_id,
-                        MemoryFact.entity == entity,
-                        MemoryFact.attribute == attribute,
-                        MemoryFact.status == "active",
-                        MemoryFact.id != new_fact.id,
-                    )
-                    .values(status="superseded", superseded_by=new_fact.id)
-                )
+            if user_id and entity and attribute and not historical and new_fact.status == "active":
+                olds = (await session.execute(select(MemoryFact).where(
+                    MemoryFact.user_id == user_id,
+                    MemoryFact.entity == entity,
+                    MemoryFact.attribute == attribute,
+                    MemoryFact.status == "active",
+                    MemoryFact.id != new_fact.id,
+                ))).scalars().all()
+                # A confident old fact contradicted by a less certain new one: ask the user first, change nothing yet.
+                if any(float(o.confidence or 0) >= 0.9 for o in olds) and float(new_fact.confidence or 0) < 0.9:
+                    new_fact.status = "unconfirmed"
+                    olds = []
+                for old in olds:
+                    # the old value stops being true when the new one starts (or when the new one was said)
+                    old.status, old.superseded_by = "superseded", new_fact.id
+                    if old.valid_to is None:
+                        old.valid_to = new_fact.valid_from or said
             stored += 1
 
         if stored:
