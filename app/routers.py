@@ -95,7 +95,11 @@ async def _extract_facts_task(
     try:
         async with async_session() as ctx_session:
             context = await _context_before(ctx_session, user_uuid, chat_uuid, said_at)
-        facts = await fact_extraction_service.extract(content, context=context, said_at=said_at)
+        # A long text: extract section by section (overlapping 6,000-character windows), so a fact on page 20 is found
+        windows = [content] if len(content) <= 6000 else [content[i:i + 6000] for i in range(0, min(len(content), 60000), 5700)]
+        facts = []
+        for w in windows:
+            facts.extend(await fact_extraction_service.extract(w, context=context, said_at=said_at))
         if not facts:
             return
         async with async_session() as fact_session:
