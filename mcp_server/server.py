@@ -187,7 +187,7 @@ async def rg_ask(message: str, chat_id: Optional[str] = None, sender: Optional[s
         r = await client.post(f"{CHAT}/resonant-chat/message",
                               headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user",
                                        "x-rg-source": "claude-code",
-                                       **({"x-rg-sender": re.sub(r"[^\w .:/·@()-]", "", sender)[:120]} if sender else {})},
+                                       **({"x-rg-sender": re.sub(r"[^A-Za-z0-9 .:/@()_-]", "", sender.replace("·", "-"))[:120]} if sender else {})},
                               json={"message": text[:20000], "chat_id": chat_id})
     if r.status_code == 402:
         return {"error": "out of RG credits"}
