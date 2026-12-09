@@ -131,6 +131,9 @@ async def tidy(user: uuid.UUID) -> Dict[str, int]:
 
 async def loop() -> None:
     """Every hour: users active in the last 7 days whose memory wasn't tidied in 24 hours."""
+    import os
+    if os.getenv("MEMORY_CARETAKER", "1") == "0":     # off for the benchmark copy
+        return
     await asyncio.sleep(120)
     while True:
         try:
