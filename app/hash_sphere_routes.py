@@ -632,6 +632,7 @@ async def extract_hash_sphere_memories(
                     "id": fid,
                     "content": _fact_with_time(f),
                     "type": "fact",
+                    "fts_match": True,   # chosen by a word match with the question: already relevant
                     "hash": f.fact_hash,
                     "rag_score": 0.0,
                     "resonance_score": 0.0,
@@ -927,6 +928,7 @@ async def extract_hash_sphere_memories(
             or (have_rag and float(m.get("rag_score", 0.0) or 0.0) >= (min_score or 0.0))
             or float(m.get("assoc_weight", 0.0) or 0.0) >= 0.2  # associative-mesh hit
             or bool(m.get("is_graph"))  # multi-hop knowledge-graph fact
+            or bool(m.get("fts_match"))  # a fact matching the question's words (carries its time range)
         ]
 
     # Session scope, final pass: mesh, facts and knowledge-graph recall run after the early filter, so
