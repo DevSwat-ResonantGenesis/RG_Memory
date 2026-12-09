@@ -167,10 +167,17 @@ class FactExtractionService:
         if self.model:
             payload["model"] = self.model
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(f"{self.llm_url}/llm/chat/completions", json=payload)
-            if resp.status_code != 200:
-                logger.warning("Fact extraction LLM returned %s", resp.status_code)
+            resp = None
+            for attempt in range(2):   # the model can be slow on a cold start: one retry, generous time limit
+                try:
+                    async with httpx.AsyncClient(timeout=60.0) as client:
+                        resp = await client.post(f"{self.llm_url}/llm/chat/completions", json=payload)
+                    if resp.status_code == 200:
+                        break
+                except httpx.TimeoutException:
+                    logger.warning("Fact extraction timed out (attempt %d)", attempt + 1)
+            if resp is None or resp.status_code != 200:
+                logger.warning("Fact extraction LLM returned %s", resp.status_code if resp is not None else "no response")
                 return []
             data = resp.json()
             choices = data.get("choices") or []
