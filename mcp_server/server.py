@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import re
 import logging
 import os
 import time
@@ -172,10 +173,12 @@ _key_cache: Dict[str, tuple] = {}
 
 
 @mcp.tool()
-async def rg_ask(message: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
+async def rg_ask(message: str, chat_id: Optional[str] = None, sender: Optional[str] = None) -> Dict[str, Any]:
     """Send a message to the user's Resonant Genesis assistant and get its reply (it can manage their agents, search
     their memory, use the platform, and reach their computer). Pass chat_id from a previous reply to continue the same
-    conversation. Actions that need approval wait for the user in RG; a message from here never counts as their yes."""
+    conversation. Pass sender to say who you are (e.g. "Claude session 1a2b3c4d · RG folder · ttys003"); each sender gets
+    its own conversation in RG. Actions that need approval wait for the user in RG; a message from here never counts as
+    their yes."""
     who = _who()
     text = (message or "").strip()
     if not text:
@@ -183,7 +186,8 @@ async def rg_ask(message: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
     async with httpx.AsyncClient(timeout=300) as client:
         r = await client.post(f"{CHAT}/resonant-chat/message",
                               headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user",
-                                       "x-rg-source": "claude-code"},
+                                       "x-rg-source": "claude-code",
+                                       **({"x-rg-sender": re.sub(r"[^\w .:/·@()-]", "", sender)[:120]} if sender else {})},
                               json={"message": text[:20000], "chat_id": chat_id})
     if r.status_code == 402:
         return {"error": "out of RG credits"}
