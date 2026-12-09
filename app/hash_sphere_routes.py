@@ -645,6 +645,16 @@ async def extract_hash_sphere_memories(
             await _date_facts_from_sources(session, new_facts)
             if injected:
                 methods_used.append("facts")
+            # Profiles (written by the memory caretaker): the subject's summary when it comes up in the question
+            from .memory_caretaker import MemoryProfile
+            ql = f" {(request.query or '').lower()} "
+            for p in (await session.execute(select(MemoryProfile).where(MemoryProfile.user_id == user_uuid))).scalars().all():
+                ent = (p.entity or "").lower()
+                mine = ent == "user" and any(w in ql for w in (" i ", " me ", " my ", " i'm ", " myself "))
+                if mine or (ent and ent != "user" and ent in ql):
+                    all_memories[f"profile_{p.id}"] = {"id": f"profile_{p.id}", "content": f"Profile of {p.entity}: {p.text}",
+                                                       "type": "fact", "is_fact": True, "fts_match": True, "rag_score": 0.0,
+                                                       "resonance_score": 0.0, "timestamp": p.updated_at.isoformat() if p.updated_at else None}
     except Exception as e:
         logger.warning("Fact injection skipped: %s", e)
 

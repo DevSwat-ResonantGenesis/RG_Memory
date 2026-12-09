@@ -316,5 +316,8 @@ async def _chain_sealer() -> None:
 
 @app.on_event("startup")
 async def _start_chain_sealer() -> None:
+    import asyncio as _aio
+    from .memory_caretaker import loop as _caretaker_loop
+    _aio.ensure_future(_caretaker_loop())   # tidies each active user's memory once a day
     global _chain_task
     _chain_task = _asyncio.create_task(_chain_sealer())

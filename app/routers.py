@@ -47,6 +47,28 @@ BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8
 router = APIRouter(prefix="/memory", tags=["memory"])
 
 
+PIECE_FROM, PIECE_SIZE, PIECE_OVERLAP = 1500, 800, 150
+
+
+def _pieces(text: str) -> List[str]:
+    """Overlapping ~800-char pieces of a long text, cut at sentence ends where possible (empty for short texts)."""
+    t = (text or "").strip()
+    if len(t) < PIECE_FROM:
+        return []
+    out, i = [], 0
+    while i < len(t) and len(out) < 40:
+        end = min(len(t), i + PIECE_SIZE)
+        if end < len(t):
+            cut = max(t.rfind(". ", i, end), t.rfind("\n", i, end))
+            if cut > i + PIECE_SIZE // 2:
+                end = cut + 1
+        out.append(t[i:end].strip())
+        if end >= len(t):
+            break
+        i = max(end - PIECE_OVERLAP, i + 1)
+    return [p for p in out if len(p) > 40]
+
+
 async def _context_before(session, user_uuid, chat_uuid, before) -> List[str]:
     """The few messages before this one in the same conversation (to resolve 'it', 'yes', 'that one')."""
     if not (user_uuid and chat_uuid):
@@ -282,6 +304,18 @@ async def ingest_memory(
             embedding=ingest_embedding,
         )
         session.add(embedding_record)
+        # A long message (a pasted report, a long note): also embed overlapping pieces, so a question about one
+        # part finds it precisely. Still ONE memory: every piece points to the same original record.
+        pieces = _pieces(payload.content)
+        if pieces:
+            try:
+                vecs = await embeddings_generator.generate(pieces, task="search_document")
+                for v in vecs or []:
+                    if v is not None and len(v) == EMBEDDING_DIM:
+                        session.add(MemoryEmbedding(memory_id=record.id, user_id=user_uuid, org_id=org_uuid, embedding=v,
+                                                    model="piece"))
+            except Exception as e:
+                logger.warning("piece embeddings skipped: %s", e)
         await session.commit()
     elif ingest_embedding:
         logger.warning(

@@ -180,8 +180,12 @@ class PgVectorSearch:
             rows = result.fetchall()
             
             results = []
+            seen_ids = set()   # a long memory has several piece embeddings: keep its best-matching piece only
             for row in rows:
                 similarity = float(row.similarity) if row.similarity else 0.0
+                if row.memory_id in seen_ids:
+                    continue
+                seen_ids.add(row.memory_id)
                 if similarity >= min_similarity:
                     results.append(VectorSearchResult(
                         memory_id=row.memory_id,
@@ -397,11 +401,13 @@ class PgVectorSearch:
             rows = result.fetchall()
 
             grouped: Dict[str, List[VectorSearchResult]] = {}
+            seen_scoped = set()   # one result per memory per scope (best piece first: rows are distance-ordered)
             for row in rows:
                 scope = row.scope
                 similarity = float(row.similarity) if row.similarity else 0.0
-                if similarity < min_similarity:
+                if similarity < min_similarity or (scope, row.memory_id) in seen_scoped:
                     continue
+                seen_scoped.add((scope, row.memory_id))
                 vsr = VectorSearchResult(
                     memory_id=row.memory_id,
                     content=decrypt_memory_content(row.content),

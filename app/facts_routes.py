@@ -147,3 +147,18 @@ async def recheck(request: Request, background_tasks: BackgroundTasks):
     _recheck_running.add(user)
     background_tasks.add_task(_recheck, user)
     return {"recheck": "started"}
+
+
+@router.get("/profiles")
+async def profiles(request: Request, session: AsyncSession = Depends(get_session)):
+    from .memory_caretaker import MemoryProfile
+    user = _user(request)
+    rows = (await session.execute(select(MemoryProfile).where(MemoryProfile.user_id == user))).scalars().all()
+    return {"profiles": [{"entity": p.entity, "text": p.text, "updated_at": p.updated_at.isoformat() if p.updated_at else None} for p in rows]}
+
+
+@router.post("/caretaker")
+async def caretaker_now(request: Request, background_tasks: BackgroundTasks):
+    from .memory_caretaker import tidy
+    background_tasks.add_task(tidy, _user(request))
+    return {"caretaker": "started"}
