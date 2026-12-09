@@ -180,6 +180,8 @@ from .agent_memory_routes import agent_memory_router
 app.include_router(visualizer_router)
 from .map_routes import router as map_router  # noqa: E402
 app.include_router(map_router)
+from .vault_routes import router as vault_router
+app.include_router(vault_router)
 app.include_router(memory_router)
 app.include_router(hash_sphere_router)
 app.include_router(public_router)
