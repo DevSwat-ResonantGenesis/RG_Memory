@@ -155,8 +155,10 @@ def compute(memories: List[Dict[str, Any]], cores: Dict[str, List[float]], ancho
     bridge_list = [{"a": a, "b": b, "weight": round(v, 3)} for (a, b), v in bridges.most_common(20)]
     return {
         "available": True,
+        # unit = 11-D distance per projected unit, so the client can draw real radii (join radius, spread)
         "projection": {"method": "principal components of the 11-D metric cores",
-                       "variance_kept": round(float(np.sum(var[:3])), 3), "per_axis": [round(float(v), 3) for v in var[:3]]},
+                       "variance_kept": round(float(np.sum(var[:3])), 3), "per_axis": [round(float(v), 3) for v in var[:3]],
+                       "unit": round(scale, 5), "join_radius": round(math.sqrt(-math.log(JOIN_GRAVITY) / _GRAVITY_BETA), 4)},
         "constants": {"gravity": "exp(-β·d²)", "beta": _GRAVITY_BETA, "join_gravity": JOIN_GRAVITY, "drift": DRIFT_GAMMA,
                       "boost_gravity": BOOST_GRAVITY, "mesh_decay_per_day": DECAY_PER_DAY},
         "space": {"memories_with_core": len(ids), "in_wells": len(member_of), "unanchored": len(ids) - len(member_of),
