@@ -314,10 +314,16 @@ async def ingest_memory(
         if pieces:
             try:
                 vecs = await embeddings_generator.generate(pieces, task="search_document")
-                for v in vecs or []:
-                    if v is not None and len(v) == EMBEDDING_DIM:
+                vecs = [v if (v is not None and len(v) == EMBEDDING_DIM) else None for v in (vecs or [])]
+                for v in vecs:
+                    if v is not None:
                         session.add(MemoryEmbedding(memory_id=record.id, user_id=user_uuid, org_id=org_uuid, embedding=v,
                                                     model="piece"))
+                # each piece also gets its own Hash Sphere point and joins the well of its own topic
+                from .memory_pieces import store_pieces
+                await store_pieces(session, record_id=record.id, user_uuid=user_uuid, org_uuid=org_uuid,
+                                   agent_hash=payload.agent_hash, text=payload.content, pieces=pieces, vectors=vecs,
+                                   embeddings_generator=embeddings_generator)
             except Exception as e:
                 logger.warning("piece embeddings skipped: %s", e)
         await session.commit()

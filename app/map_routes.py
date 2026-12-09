@@ -123,8 +123,16 @@ async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, l
     anchors = [{"id": str(a.id), "text": (a.anchor_text or "")[:80], "importance": round(float(a.importance_score or 0), 3),
                 "members": int((a.extra_metadata or {}).get("member_count", 1)),
                 "core": (a.extra_metadata or {}).get("metric_vector")} for a in anchor_rows]
+    piece_list = []
+    try:   # pieces of long memories (their own Hash Sphere points)
+        from .memory_pieces import MemoryPiece
+        from .services.hash_sphere_core import core_from_stored as _cfs
+        prow = (await session.execute(select(MemoryPiece).where(MemoryPiece.user_id == uid).limit(3000))).scalars().all()
+        piece_list = [{"memory": str(p.memory_id), "idx": p.idx, "start": p.start, "len": p.length, "core": _cfs(p.core)} for p in prow]
+    except Exception:
+        piece_list = []
     try:
-        physics = memory_physics.compute(memories, cores, anchors, edge_list, facts_by_mem)
+        physics = memory_physics.compute(memories, cores, anchors, edge_list, facts_by_mem, piece_list)
     except Exception as e:  # the map still works without the physics layer
         physics = {"available": False, "reason": f"physics unavailable: {type(e).__name__}"}
     total = (await session.execute(select(func.count()).select_from(MemoryRecord).where(MemoryRecord.user_id == uid))).scalar()

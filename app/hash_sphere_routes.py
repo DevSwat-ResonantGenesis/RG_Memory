@@ -757,11 +757,23 @@ async def extract_hash_sphere_memories(
     except Exception as e:
         logger.debug("Anchor gravity_boosts skipped: %s", e)
 
+    # Long memories: their pieces have their own points; gravity takes the memory's closest point to the question.
+    pieces_by_id: Dict[str, list] = {}
+    try:
+        from .memory_pieces import piece_cores
+        pieces_by_id = await piece_cores(session, candidate_ids)
+    except Exception as e:
+        logger.debug("piece cores skipped: %s", e)
+
     gravity_hits = 0
     for mem in memories_list:
         mv = core_by_id.get(mem.get("id"))
         if mv is not None:
             g = hs_gravity(query_metric, mv)
+            for pv in pieces_by_id.get(mem.get("id"), []):
+                pg = hs_gravity(query_metric, pv)
+                if pg > g:
+                    g, mv = pg, pv      # the piece is closer: its point (and well) count
             # Anchor pull: if the memory sits in a well the query also falls into,
             # add a fraction of that well's weight (dense/important regions surface).
             if wells:

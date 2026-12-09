@@ -61,7 +61,8 @@ def effective_weight(weight: float, last_reinforced: Optional[datetime]) -> floa
 
 
 def compute(memories: List[Dict[str, Any]], cores: Dict[str, List[float]], anchors: List[Dict[str, Any]],
-            edges: List[Dict[str, Any]], facts_by_mem: Dict[str, List[Dict[str, str]]]) -> Dict[str, Any]:
+            edges: List[Dict[str, Any]], facts_by_mem: Dict[str, List[Dict[str, str]]],
+            pieces: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """memories: the map's memory dicts (mutated: proj, well, g); cores: id -> 11-D metric core;
     anchors: [{id, text, importance, members, core}]; edges: [{a, b, w(effective)}]."""
     ids = [m["id"] for m in memories if m["id"] in cores]
@@ -152,6 +153,24 @@ def compute(memories: List[Dict[str, Any]], cores: Dict[str, List[float]], ancho
             "entities": [e for e, _ in ents.most_common(5)],
         })
     clusters.sort(key=lambda c: -c["members"])
+    # Pieces of long memories: their own points, same projection, membership by real 11-D gravity
+    piece_out = []
+    for pc in pieces or []:
+        v = pc.get("core")
+        if not v or len(v) < X.shape[1] or pc.get("memory") not in by_id:
+            continue
+        c = np.array(v[:X.shape[1]], dtype=float)
+        p = (c - mean) @ comps.T
+        if k < 3:
+            p = np.concatenate([p, np.zeros(3 - k)])
+        best, bg = None, 0.0
+        for w in wells:
+            g = _gravity(c, w["_c"])
+            if g > bg:
+                best, bg = w["id"], g
+        piece_out.append({"memory": pc["memory"], "idx": pc["idx"], "start": pc.get("start"), "len": pc.get("len"),
+                          "proj": (p / scale).round(4).tolist(),
+                          **({"well": best, "g": round(bg, 3)} if best and bg >= JOIN_GRAVITY else {})})
     bridge_list = [{"a": a, "b": b, "weight": round(v, 3)} for (a, b), v in bridges.most_common(20)]
     return {
         "available": True,
@@ -163,6 +182,6 @@ def compute(memories: List[Dict[str, Any]], cores: Dict[str, List[float]], ancho
                       "boost_gravity": BOOST_GRAVITY, "mesh_decay_per_day": DECAY_PER_DAY},
         "space": {"memories_with_core": len(ids), "in_wells": len(member_of), "unanchored": len(ids) - len(member_of),
                   "wells": len(wells), "mean_nearest_gravity": round(nn, 3) if nn is not None else None},
-        "clusters": clusters, "bridges": bridge_list,
+        "clusters": clusters, "bridges": bridge_list, "pieces": piece_out,
         "axis_names": AXIS_NAMES,
     }
