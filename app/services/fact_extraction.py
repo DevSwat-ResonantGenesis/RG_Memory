@@ -55,7 +55,9 @@ _SYSTEM_PROMPT = (
     "- canonical, lowercase, singular noun (name, location, occupation, employer, goal, preference, company, phone, address).\n"
     "- NEVER prefix with current_/previous_/former_/new_; use the base attribute.\n"
     "- A past state with dates is still a fact (e.g. location=Kyiv valid_from 2019 valid_to 2023).\n"
-    "Extract only stable, reusable facts, not questions, greetings, chit-chat or transient state. If none, return []."
+    "Extract only stable, reusable facts, not questions, greetings, chit-chat or transient state. Transient state "
+    "includes: deploy/build/test status, errors and failures, 'not done yet', run or task progress, internal ids, "
+    "file paths, version numbers and tool output; never extract those. If none, return []."
 )
 
 
