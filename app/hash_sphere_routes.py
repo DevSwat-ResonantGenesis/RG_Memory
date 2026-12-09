@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 # Time-aware ranking (multiplicative on hybrid_score); env-tunable for benchmark sweeps.
 TIME_WINDOW_BOOST = float(os.getenv("MEMORY_TIME_WINDOW_BOOST", "0.5"))
 TIME_ORDER_BOOST = float(os.getenv("MEMORY_TIME_ORDER_BOOST", "0.35"))
+TIME_WINDOW_ADD = float(os.getenv("MEMORY_TIME_WINDOW_ADD", "0.35"))
 
 hash_sphere_router = APIRouter(prefix="/memory", tags=["hash-sphere"])
 public_router = APIRouter(prefix="/public", tags=["public"])
@@ -658,6 +659,27 @@ async def extract_hash_sphere_memories(
     except Exception as e:
         logger.warning("Fact injection skipped: %s", e)
 
+    # Time: a question that names a time ("a year ago", "yesterday", "in November", "last week") brings in the
+    # memories from that window directly, even if they share no words with the question.
+    try:
+        _ti = temporal_query.parse(request.query, as_of_dt)
+        if _ti.window and user_uuid:
+            _lo, _hi = _ti.window
+            _q = select(MemoryRecord).where(MemoryRecord.user_id == user_uuid, MemoryRecord.created_at >= _lo,
+                                            MemoryRecord.created_at < _hi)
+            if session_uuid:
+                _q = _q.where(MemoryRecord.chat_id == session_uuid)
+            for r in (await session.execute(_q.order_by(MemoryRecord.created_at.desc()).limit(25))).scalars().all():
+                mid = str(r.id)
+                if mid not in all_memories:
+                    from .services.memory_encryption import decrypt_memory_content as _dec
+                    all_memories[mid] = {"id": mid, "content": _dec(r.content) if r.content else "", "rag_score": 0.0,
+                                         "resonance_score": 0.0, "timestamp": r.created_at.isoformat() if r.created_at else None,
+                                         "hash": r.hash, "time_window_candidate": True}
+            methods_used.append("time_window")
+    except Exception as e:
+        logger.warning("Time-window recall skipped: %s", e)
+
     # Agent scope filter (covers every recall path above: cosine, BM25, proximity, mesh).
     if request_agent and all_memories:
         try:
@@ -864,9 +886,11 @@ async def extract_hash_sphere_memories(
             relevant = [m for m in ranked_memories[:40] if _ts(m) is not None]
             if intent.window:
                 lo, hi = intent.window
-                for m in relevant:
+                for m in [x for x in ranked_memories[:300] if _ts(x) is not None]:   # every candidate, incl. window ones
                     if lo <= _ts(m) < hi:
-                        m["hybrid_score"] = float(m.get("hybrid_score", 0.0)) * (1.0 + TIME_WINDOW_BOOST)
+                        # in the window the question points at: a real signal, added (a memory sharing no words with
+                        # "what did we talk about a year ago" still has to surface)
+                        m["hybrid_score"] = float(m.get("hybrid_score", 0.0)) * (1.0 + TIME_WINDOW_BOOST) + TIME_WINDOW_ADD
                         m["in_time_window"] = True
             if (intent.latest or intent.earliest) and len(relevant) > 1:
                 order = sorted(relevant, key=_ts, reverse=intent.latest)
@@ -951,6 +975,7 @@ async def extract_hash_sphere_memories(
             or float(m.get("assoc_weight", 0.0) or 0.0) >= 0.2  # associative-mesh hit
             or bool(m.get("is_graph"))  # multi-hop knowledge-graph fact
             or bool(m.get("fts_match"))  # a fact matching the question's words (carries its time range)
+            or bool(m.get("in_time_window"))  # from the time the question asks about ("a month ago", "yesterday")
         ]
 
     # Session scope, final pass: mesh, facts and knowledge-graph recall run after the early filter, so
