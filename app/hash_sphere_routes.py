@@ -645,7 +645,7 @@ async def extract_hash_sphere_memories(
             if injected:
                 methods_used.append("facts")
     except Exception as e:
-        logger.debug("Fact injection skipped: %s", e)
+        logger.warning("Fact injection skipped: %s", e)
 
     # Agent scope filter (covers every recall path above: cosine, BM25, proximity, mesh).
     if request_agent and all_memories:
@@ -892,7 +892,7 @@ async def extract_hash_sphere_memories(
                         touched += 1
                     else:
                         entry = {
-                            "id": fid, "content": f.fact, "type": "fact",
+                            "id": fid, "content": _fact_with_time(f), "type": "fact",
                             "is_fact": True, "is_graph": True, "hop": hop,
                             "rag_score": 0.0, "gravity_score": 0.0,
                             "hybrid_score": graph_score,
