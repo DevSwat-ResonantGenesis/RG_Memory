@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 TIME_WINDOW_BOOST = float(os.getenv("MEMORY_TIME_WINDOW_BOOST", "0.5"))
 TIME_ORDER_BOOST = float(os.getenv("MEMORY_TIME_ORDER_BOOST", "0.35"))
 TIME_WINDOW_ADD = float(os.getenv("MEMORY_TIME_WINDOW_ADD", "0.35"))
+TIME_OUTSIDE_FACTOR = float(os.getenv("MEMORY_TIME_OUTSIDE_FACTOR", "0.5"))
 
 hash_sphere_router = APIRouter(prefix="/memory", tags=["hash-sphere"])
 public_router = APIRouter(prefix="/public", tags=["public"])
@@ -887,6 +888,10 @@ async def extract_hash_sphere_memories(
             if intent.window:
                 lo, hi = intent.window
                 for m in [x for x in ranked_memories[:300] if _ts(x) is not None]:   # every candidate, incl. window ones
+                    if not (lo <= _ts(m) < hi):
+                        # the user named a time: memories from other times step back (still there if nothing fits)
+                        m["hybrid_score"] = float(m.get("hybrid_score", 0.0)) * TIME_OUTSIDE_FACTOR
+                        continue
                     if lo <= _ts(m) < hi:
                         # in the window the question points at: a real signal, added (a memory sharing no words with
                         # "what did we talk about a year ago" still has to surface)
