@@ -56,7 +56,7 @@ def _pieces(text: str) -> List[str]:
     if len(t) < PIECE_FROM:
         return []
     out, i = [], 0
-    while i < len(t) and len(out) < 40:
+    while i < len(t) and len(out) < 150:
         end = min(len(t), i + PIECE_SIZE)
         if end < len(t):
             cut = max(t.rfind(". ", i, end), t.rfind("\n", i, end))
