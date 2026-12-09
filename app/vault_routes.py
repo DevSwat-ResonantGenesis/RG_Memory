@@ -65,12 +65,18 @@ class VaultItem(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+PREVIEW_USERS = {u.strip() for u in (os.getenv("PREVIEW_USERS") or "").split(",") if u.strip()}
+
+
 def _user(request: Request) -> uuid.UUID:
     uid = (request.headers.get("x-user-id") or "").strip()
     try:
-        return uuid.UUID(uid)
+        u = uuid.UUID(uid)
     except ValueError:
         raise HTTPException(status_code=401, detail="sign in to use your vault")
+    if PREVIEW_USERS and str(u) not in PREVIEW_USERS:     # still in preview: only these accounts
+        raise HTTPException(status_code=403, detail="the personal vault isn't available on this account yet")
+    return u
 
 
 def _enc(v: Optional[str]) -> Optional[str]:
