@@ -22,7 +22,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_session
-from .models import (MemoryChainBatch, MemoryChainBlock, MemoryChainEntry, MemoryEdge, MemoryFact, MemoryRecord)
+from .models import (MemoryAnchor, MemoryChainBatch, MemoryChainBlock, MemoryChainEntry, MemoryEdge, MemoryFact, MemoryRecord)
+from . import memory_physics
+from .services.hash_sphere_core import core_from_stored
 from .services.memory_chain import log_url
 from .services.memory_encryption import decrypt_memory_content
 
@@ -76,13 +78,19 @@ async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, l
 
     id_set = {str(i) for i in ids}
     edges = (await session.execute(
-        select(MemoryEdge.src_id, MemoryEdge.dst_id, MemoryEdge.weight, MemoryEdge.coretrieval_count)
+        select(MemoryEdge.src_id, MemoryEdge.dst_id, MemoryEdge.weight, MemoryEdge.coretrieval_count, MemoryEdge.last_reinforced)
         .where(MemoryEdge.user_id == uid).order_by(MemoryEdge.weight.desc()).limit(4000)
     )).all()
-    edge_list = [{"a": str(s), "b": str(d), "w": round(float(w or 0), 3), "n": int(c or 1)}
-                 for s, d, w, c in edges if str(s) in id_set and str(d) in id_set]
+    # Mesh links at their real strength today: weight · 0.97^(days since last reinforced), as recall reads them.
+    edge_list = []
+    for s, d, w, c, lr in edges:
+        if str(s) in id_set and str(d) in id_set:
+            ew = memory_physics.effective_weight(w, lr)
+            if ew >= 0.02:
+                edge_list.append({"a": str(s), "b": str(d), "w": round(ew, 3), "w0": round(float(w or 0), 3), "n": int(c or 1)})
 
     memories = []
+    cores: Dict[str, List[float]] = {}
     for r in recs:
         mid = str(r.id)
         pos = [r.xyz_x, r.xyz_y, r.xyz_z]
@@ -100,14 +108,29 @@ async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, l
             "cluster": r.cluster_name, "pos": [round(p / norm, 4) for p in pos],
             "weight": round(float(r.meaning_score or 0.5), 3), "facts": facts_by_mem.get(mid, []),
             "chain": chain.get(mid, {"status": "none"}), "author": meta.get("signed_by"),
+            "physics": memory_physics.axes_of(r.hash_sphere_coords),
         })
+        core = core_from_stored(r.hash_sphere_coords)
+        if core:
+            cores[mid] = core
 
     entities = sorted(({"name": e, "memories": sorted(m)} for e, m in entity_mems.items() if e not in ("user", "i")),
                       key=lambda x: -len(x["memories"]))[:60]
+    # The live gravity wells (emergent anchors) and the physics computed from the same model recall uses.
+    anchor_rows = (await session.execute(select(MemoryAnchor).where(
+        MemoryAnchor.user_id == uid, MemoryAnchor.anchor_type == "emergent", MemoryAnchor.is_archived == False)  # noqa: E712
+        .limit(300))).scalars().all()
+    anchors = [{"id": str(a.id), "text": (a.anchor_text or "")[:80], "importance": round(float(a.importance_score or 0), 3),
+                "members": int((a.extra_metadata or {}).get("member_count", 1)),
+                "core": (a.extra_metadata or {}).get("metric_vector")} for a in anchor_rows]
+    try:
+        physics = memory_physics.compute(memories, cores, anchors, edge_list, facts_by_mem)
+    except Exception as e:  # the map still works without the physics layer
+        physics = {"available": False, "reason": f"physics unavailable: {type(e).__name__}"}
     total = (await session.execute(select(func.count()).select_from(MemoryRecord).where(MemoryRecord.user_id == uid))).scalar()
     status = Counter(m["chain"]["status"] for m in memories)
     return {
-        "memories": memories, "edges": edge_list, "entities": entities,
+        "memories": memories, "edges": edge_list, "entities": entities, "physics": physics,
         "stats": {"memories": int(total or 0), "shown": len(memories), "facts": len(facts), "links": len(edge_list),
                   "entities": len(entity_mems), "chats": len({m["chat"] for m in memories if m["chat"]}),
                   "chain": dict(status), "log": log_url()},
