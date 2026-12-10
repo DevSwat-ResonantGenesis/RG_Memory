@@ -34,7 +34,8 @@ API (prefix /memory/keychain; x-user-id from the gateway or an internal service)
   GET    /events                                 (open)
 Internal (x-internal-service-key):
   POST   /internal/granted    {agent_id}                       what this agent may use
-  POST   /internal/use        {agent_id, item_id, purpose: read|login, host?}
+  POST   /internal/use        {agent_id, item_id, purpose: read|login|api, host?}   (api: the agent engine adds the
+                                token to a request to that item's own host; the agent never sees it)
 """
 from __future__ import annotations
 
@@ -97,7 +98,7 @@ class KeychainItem(Base):
     __tablename__ = "keychain_items"
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), index=True, nullable=False)
-    kind = Column(String(8), nullable=False)          # login | data
+    kind = Column(String(8), nullable=False)          # login | data | api (base URL + token)
     title = Column(Text, nullable=False)              # encrypted
     url = Column(Text, nullable=True)                 # encrypted
     username = Column(Text, nullable=True)            # encrypted
@@ -400,8 +401,8 @@ async def add_item(request: Request, payload: Dict[str, Any] = Body(...), sessio
         raise HTTPException(status_code=403, detail="add logins and data on the keychain page")
     await _need_open(session, user)
     kind = str(payload.get("kind") or "login")
-    if kind not in ("login", "data"):
-        raise HTTPException(status_code=422, detail="kind is login or data")
+    if kind not in ("login", "data", "api"):
+        raise HTTPException(status_code=422, detail="kind is login, data or api")
     title = str(payload.get("title") or "").strip()[:200]
     secret = str(payload.get("secret") or "")
     if not title or not secret:
@@ -409,6 +410,8 @@ async def add_item(request: Request, payload: Dict[str, Any] = Body(...), sessio
     url = str(payload.get("url") or "").strip()[:500] or None
     if kind == "login" and not _host(url):
         raise HTTPException(status_code=422, detail="a login needs its website, so it's only ever typed there")
+    if kind == "api" and not (url or "").startswith("https://"):
+        raise HTTPException(status_code=422, detail="an API key needs its https base URL, so it's only ever sent there")
     it = KeychainItem(user_id=user, kind=kind, title=_enc(title), url=_enc(url), secret=_enc(secret[:20000]),
                       username=_enc(str(payload.get("username") or "").strip()[:300] or None))
     session.add(it)
@@ -584,7 +587,8 @@ async def internal_granted(request: Request, payload: Dict[str, Any] = Body(...)
         it = await session.get(KeychainItem, g.item_id)
         if it:
             out.append({"item_id": str(it.id), "kind": it.kind, "title": _dec(it.title),
-                        "site": _host(_dec(it.url)) if it.kind == "login" else None,
+                        "site": _host(_dec(it.url)) if it.kind in ("login", "api") else None,
+                        "base_url": _dec(it.url) if it.kind == "api" else None,
                         "until": g.expires_at.isoformat() if g.expires_at else None})
     return {"items": out}
 
@@ -614,6 +618,14 @@ async def internal_use(request: Request, payload: Dict[str, Any] = Body(...), se
         if not grant:
             await _log(session, user, "use_denied", actor, agent_id=aid, item_id=it.id, ok=False, detail="no access")
             raise HTTPException(status_code=403, detail="this agent has no access to that item (or it expired)")
+    if it.kind == "api":
+        if purpose != "api":
+            await _log(session, user, "use_denied", actor, agent_id=aid, item_id=it.id, ok=False, detail="api read")
+            raise HTTPException(status_code=403, detail="API keys are added to requests by the platform, never shown")
+        site, here = _host(_dec(it.url)), (str(payload.get("host") or "")).lower().removeprefix("www.")
+        if here != site:
+            await _log(session, user, "use_denied", actor, agent_id=aid, item_id=it.id, ok=False, detail=f"wrong host {here[:80]}")
+            raise HTTPException(status_code=403, detail=f"this API key is only sent to {site}")
     if it.kind == "login":
         if purpose != "login":
             await _log(session, user, "use_denied", actor, agent_id=aid, item_id=it.id, ok=False, detail="login read")
@@ -627,6 +639,8 @@ async def internal_use(request: Request, payload: Dict[str, Any] = Body(...), se
         grant.last_used_at = _now()
         await session.commit()
     await _log(session, user, "used", actor, agent_id=aid, item_id=it.id, detail=purpose)
+    if it.kind == "api":
+        return {"kind": "api", "base_url": _dec(it.url), "token": _dec(it.secret), "site": _host(_dec(it.url))}
     if it.kind == "login":
         return {"kind": "login", "username": _dec(it.username), "password": _dec(it.secret), "site": _host(_dec(it.url))}
     return {"kind": "data", "title": _dec(it.title), "text": _dec(it.secret)}
