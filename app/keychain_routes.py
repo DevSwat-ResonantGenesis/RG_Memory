@@ -26,6 +26,7 @@ API (prefix /memory/keychain; x-user-id from the gateway or an internal service)
   GET    /items                                  (open)  titles, kinds, sites, usernames; never secrets
   POST   /items               {kind, title, url?, username?, secret}      (open)
   GET    /items/{id}/reveal                      (open, user only)
+  PATCH  /items/{id}          {title?, url?, username?, secret?}  (open; a new host revokes its grants)
   DELETE /items/{id}                             (open)
   GET    /grants                                 (open)
   POST   /grants              {item_id, agents:[{id,name}], duration: 10m|1h|1d|30d|forever}   (open)
@@ -440,6 +441,44 @@ async def _mine(session: AsyncSession, user: uuid.UUID, item_id: str) -> Keychai
     if not it or it.user_id != user:
         raise HTTPException(status_code=404, detail="no such item")
     return it
+
+
+@router.patch("/items/{item_id}")
+async def update_item(item_id: str, request: Request, payload: Dict[str, Any] = Body(...), session: AsyncSession = Depends(get_session)):
+    """Replace a secret (rotate a token or password) or fix the name, website/base URL or username. Only on the keychain
+    page with the keychain open. If the website's host changes, existing grants are revoked (the secret would otherwise
+    go somewhere the user didn't grant)."""
+    user = _user(request)
+    if _actor(request) != "you":
+        raise HTTPException(status_code=403, detail="change keychain items on the keychain page")
+    await _need_open(session, user)
+    it = await _mine(session, user, item_id)
+    changed = []
+    if payload.get("title"):
+        it.title = _enc(str(payload["title"]).strip()[:200]); changed.append("name")
+    if payload.get("username") is not None and it.kind == "login":
+        it.username = _enc(str(payload["username"]).strip()[:300] or None); changed.append("username")
+    host_changed = False
+    if payload.get("url"):
+        url = str(payload["url"]).strip()[:500]
+        if it.kind == "login" and not _host(url):
+            raise HTTPException(status_code=422, detail="a login needs its website")
+        if it.kind == "api" and not url.startswith("https://"):
+            raise HTTPException(status_code=422, detail="an API key needs its https base URL")
+        host_changed = _host(url) != _host(_dec(it.url))
+        it.url = _enc(url); changed.append("website")
+    if payload.get("secret"):
+        it.secret = _enc(str(payload["secret"])[:20000]); changed.append("secret")
+    if not changed:
+        raise HTTPException(status_code=422, detail="nothing to change")
+    it.updated_at = _now()
+    revoked = 0
+    if host_changed:
+        for g in (await session.execute(select(KeychainGrant).where(and_(KeychainGrant.item_id == it.id, KeychainGrant.revoked_at.is_(None))))).scalars().all():
+            g.revoked_at = _now(); g.ended_logged = True; revoked += 1
+    await session.commit()
+    await _log(session, user, "item_updated", "you", item_id=it.id, detail=", ".join(changed) + (f"; {revoked} grants revoked (new host)" if revoked else ""))
+    return {**_item_view(it), "changed": changed, "grants_revoked": revoked}
 
 
 @router.delete("/items/{item_id}")
