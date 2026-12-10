@@ -18,7 +18,7 @@ from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_session
@@ -39,20 +39,71 @@ def _fallback_pos(mid: str) -> List[float]:
     return [math.sin(phi) * math.cos(theta), math.cos(phi), math.sin(phi) * math.sin(theta)]
 
 
+async def _owned_agent_hashes(user_id: str) -> List[str]:
+    """The public hashes of the user's own agents (their shared know-how is stored under these)."""
+    import os
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(f"{os.getenv('AGENT_ENGINE_URL', 'http://agent_engine_service:8000')}/agents/",
+                            headers={"x-user-id": user_id})
+        return [a["agent_public_hash"] for a in (r.json() if r.status_code == 200 else []) if a.get("agent_public_hash")]
+    except Exception:
+        return []
+
+
+def _view_filter(view: str, uid, owned: List[str]):
+    if view == "mine":
+        return and_(MemoryRecord.user_id == uid, MemoryRecord.agent_hash.is_(None))
+    if view == "agents":     # what agents learned about this user (on the user's own chain)
+        return and_(MemoryRecord.user_id == uid, MemoryRecord.agent_hash.isnot(None))
+    if view == "knowhow":    # the shared, non-personal memory of the user's own agents (Class A chains)
+        return and_(MemoryRecord.user_id.is_(None), MemoryRecord.agent_hash.in_(owned or ["-"]))
+    return MemoryRecord.user_id == uid
+
+
+async def _chain_summary(session: AsyncSession, keys: List[str]) -> Dict[str, int]:
+    if not keys:
+        return {"chains": 0, "entries": 0, "sealed": 0, "blocks": 0}
+    row = (await session.execute(select(func.count(), func.count(MemoryChainEntry.block_id),
+                                        func.count(func.distinct(MemoryChainEntry.block_id)))
+                                 .where(MemoryChainEntry.chain_key.in_(keys)))).one()
+    return {"chains": len(keys), "entries": int(row[0]), "sealed": int(row[1]), "blocks": int(row[2])}
+
+
+@router.get("/map/views")
+async def memory_map_views(user_id: str = Query(...), session: AsyncSession = Depends(get_session)) -> Dict[str, Any]:
+    """How many memories each view has, and the size of the chains behind them (for the map's switch)."""
+    from .services import memory_chain
+    try:
+        uid = uuid.UUID(user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad user_id")
+    owned = await _owned_agent_hashes(user_id)
+    counts = {}
+    for v in ("mine", "agents", "knowhow"):
+        counts[v] = int((await session.execute(select(func.count()).select_from(MemoryRecord).where(_view_filter(v, uid, owned)))).scalar() or 0)
+    u = memory_chain.chain_for(user_id, None)
+    a_keys = [k for k in (memory_chain.chain_for(None, h) for h in owned) if k]
+    return {"counts": counts, "agents_owned": len(owned),
+            "chains": {"U": await _chain_summary(session, [u[1]] if u else []),
+                       "A": await _chain_summary(session, [k[1] for k in a_keys])}}
+
+
 @router.get("/map")
-async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, le=2000),
+async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, le=2000), view: str = Query("all"),
                      session: AsyncSession = Depends(get_session)) -> Dict[str, Any]:
     try:
         uid = uuid.UUID(user_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="bad user_id")
-
+    owned = await _owned_agent_hashes(user_id) if view == "knowhow" else []
     recs = (await session.execute(
-        select(MemoryRecord).where(MemoryRecord.user_id == uid).order_by(MemoryRecord.created_at.desc()).limit(limit)
+        select(MemoryRecord).where(_view_filter(view, uid, owned)).order_by(MemoryRecord.created_at.desc()).limit(limit)
     )).scalars().all()
     ids = [r.id for r in recs]
     if not ids:
-        return {"memories": [], "edges": [], "entities": [], "stats": {"memories": 0}}
+        return {"memories": [], "edges": [], "entities": [], "view": view, "stats": {"memories": 0, "shown": 0, "chain": {}}}
 
     # chain status per memory: entry -> block -> round batch (published once it has a log index)
     chain_rows = (await session.execute(
@@ -135,10 +186,10 @@ async def memory_map(user_id: str = Query(...), limit: int = Query(600, ge=10, l
         physics = memory_physics.compute(memories, cores, anchors, edge_list, facts_by_mem, piece_list)
     except Exception as e:  # the map still works without the physics layer
         physics = {"available": False, "reason": f"physics unavailable: {type(e).__name__}"}
-    total = (await session.execute(select(func.count()).select_from(MemoryRecord).where(MemoryRecord.user_id == uid))).scalar()
+    total = (await session.execute(select(func.count()).select_from(MemoryRecord).where(_view_filter(view, uid, owned)))).scalar()
     status = Counter(m["chain"]["status"] for m in memories)
     return {
-        "memories": memories, "edges": edge_list, "entities": entities, "physics": physics,
+        "memories": memories, "edges": edge_list, "entities": entities, "physics": physics, "view": view,
         "stats": {"memories": int(total or 0), "shown": len(memories), "facts": len(facts), "links": len(edge_list),
                   "entities": len(entity_mems), "chats": len({m["chat"] for m in memories if m["chat"]}),
                   "chain": dict(status), "log": log_url()},

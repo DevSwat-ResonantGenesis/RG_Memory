@@ -1277,7 +1277,20 @@ async def chain_status(session: AsyncSession = Depends(get_session)):
         "receipts": (last.receipt_seq + 1) if last else 0,
         "published_receipts": int(published),
         "last_receipt": {"seq": last.receipt_seq, "id": last.receipt_id, "log_index": last.log_index} if last else None,
+        "classes": await _chain_classes(session),
     }
+
+
+async def _chain_classes(session: AsyncSession) -> Dict[str, Any]:
+    """Platform-wide totals per chain class (U = one chain per user, A = one per agent). Counts only, nothing personal."""
+    from .models import MemoryChainEntry
+    from sqlalchemy import func as _f
+    rows = (await session.execute(select(MemoryChainEntry.chain_class, _f.count(_f.distinct(MemoryChainEntry.chain_key)),
+                                         _f.count(), _f.count(MemoryChainEntry.block_id),
+                                         _f.count(_f.distinct(MemoryChainEntry.block_id)))
+                                  .group_by(MemoryChainEntry.chain_class))).all()
+    return {cls: {"chains": int(ch), "entries": int(n), "sealed": int(sealed), "blocks": int(blocks)}
+            for cls, ch, n, sealed, blocks in rows}
 
 
 @router.get("/chain/proof/{memory_id}")
