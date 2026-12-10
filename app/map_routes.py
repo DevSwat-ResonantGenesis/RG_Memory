@@ -66,9 +66,11 @@ async def _chain_summary(session: AsyncSession, keys: List[str]) -> Dict[str, in
     if not keys:
         return {"chains": 0, "entries": 0, "sealed": 0, "blocks": 0}
     row = (await session.execute(select(func.count(), func.count(MemoryChainEntry.block_id),
-                                        func.count(func.distinct(MemoryChainEntry.block_id)))
+                                        func.count(func.distinct(MemoryChainEntry.block_id)),
+                                        func.count(func.distinct(MemoryChainEntry.chain_key)))
                                  .where(MemoryChainEntry.chain_key.in_(keys)))).one()
-    return {"chains": len(keys), "entries": int(row[0]), "sealed": int(row[1]), "blocks": int(row[2])}
+    # a chain exists once something is committed to it
+    return {"chains": int(row[3]), "entries": int(row[0]), "sealed": int(row[1]), "blocks": int(row[2])}
 
 
 @router.get("/map/views")
