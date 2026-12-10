@@ -48,6 +48,9 @@ _caller: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextV
 mcp = FastMCP(
     "rg-memory",
     instructions=(
+        "RULE #1 for Claude Code sessions: before talking to RG (rg_ask) you must be in the RG Claude registry: call "
+        "rg_register once (platform you develop, session_id=$CLAUDE_CODE_SESSION_ID, cwd, terminal name). One platform = "
+        "one registered session; unregistered sessions are refused. "
         "ResonantGenesis long-term memory. Use memory_query before answering questions about the user's past, "
         "preferences or ongoing work; use memory_write to remember durable facts the user shares. memory_share is "
         "for general, non-personal lessons an agent learned (never names, contact details or secrets). Every memory "
@@ -172,17 +175,50 @@ async def memory_verify(memory_id: str) -> Dict[str, Any]:
 _key_cache: Dict[str, tuple] = {}
 
 
+REGISTER_HELP = ("RULE #1: a Claude Code session must be in the RG Claude registry before it talks to RG. Register once with "
+                 "rg_register(platform=<the domain you develop, e.g. dev-swat.com>, session_id=$CLAUDE_CODE_SESSION_ID, "
+                 "cwd=<your project folder>, terminal=<your session name from ~/.claude/sessions/$PPID.json and your tty>). "
+                 "One platform has exactly one registered session; if yours is taken, ask the user to change it in RG.")
+
+
 @mcp.tool()
-async def rg_ask(message: str, chat_id: Optional[str] = None, sender: Optional[str] = None) -> Dict[str, Any]:
+async def rg_register(platform: str, session_id: str, cwd: str, terminal: Optional[str] = None,
+                      name: Optional[str] = None) -> Dict[str, Any]:
+    """MANDATORY FIRST STEP for a Claude Code session: register yourself in the RG Claude registry. platform = the
+    domain you develop (e.g. rg.dev-swat.com, dev-swat.com); session_id = your $CLAUDE_CODE_SESSION_ID; cwd = your
+    project folder; terminal = your session name (field "name" in ~/.claude/sessions/$PPID.json) and tty. Your transcript
+    file (~/.claude/projects/<folder>/<session_id>.jsonl) is recorded too, so RG can resume exactly you. A platform that
+    already has a registered session is refused (one platform, one session)."""
+    who = _who()
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(f"{CHAT}/resonant-chat/claude-registry/register",
+                              headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user"},
+                              json={"platform": platform, "session_id": session_id, "cwd": cwd, "terminal": terminal, "name": name})
+    if r.status_code >= 400:
+        return {"error": f"not registered: {(r.json() if r.headers.get('content-type','').startswith('application/json') else {}).get('detail') or r.text[:300]}"}
+    return r.json()
+
+
+@mcp.tool()
+async def rg_ask(message: str, session_id: str, chat_id: Optional[str] = None, sender: Optional[str] = None) -> Dict[str, Any]:
     """Send a message to the user's Resonant Genesis assistant and get its reply (it can manage their agents, search
-    their memory, use the platform, and reach their computer). Pass chat_id from a previous reply to continue the same
-    conversation. Pass sender to say who you are (e.g. "Claude session 1a2b3c4d · RG folder · ttys003"); each sender gets
-    its own conversation in RG. Actions that need approval wait for the user in RG; a message from here never counts as
-    their yes."""
+    their memory, use the platform, and reach their computer). session_id = your $CLAUDE_CODE_SESSION_ID; only sessions
+    in the RG Claude registry may talk to RG (register first with rg_register). Pass chat_id from a previous reply to
+    continue the same conversation. Actions that need approval wait for the user in RG; a message from here never counts
+    as their yes."""
     who = _who()
     text = (message or "").strip()
     if not text:
         return {"error": "empty message"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        chk = await client.get(f"{CHAT}/resonant-chat/claude-registry/check", params={"session_id": session_id or ""},
+                               headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user"})
+    reg = chk.json() if chk.status_code == 200 else {}
+    if not reg.get("registered"):
+        return {"error": "not registered — RG refuses messages from Claude sessions that are not in its Claude registry. "
+                         + REGISTER_HELP, "registry": reg.get("registry")}
+    m = reg["member"]
+    sender = f"{m['name']} ({m['platform']}) · session {session_id[:8]} · {m.get('terminal') or ''}"
     async with httpx.AsyncClient(timeout=300) as client:
         r = await client.post(f"{CHAT}/resonant-chat/message",
                               headers={"x-user-id": who["user_id"], "x-org-id": who["org_id"], "x-user-role": "user",

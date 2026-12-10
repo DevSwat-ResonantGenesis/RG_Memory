@@ -48,38 +48,23 @@ async def create_rag_memory(
     # CHECK RAG DOCUMENT LIMIT (GTM Critical)
     # ============================================
     if user_id:
-        user_plan = "developer"
         unlimited_credits = request.headers.get("x-unlimited-credits", "").lower() in ("true", "1")
-        header_plan = request.headers.get("x-user-plan", "").lower()
-        header_role = request.headers.get("x-user-role", "").lower()
-        
-        if unlimited_credits or header_role in ("platform_owner", "owner", "admin"):
-            user_plan = "unlimited"
-        elif header_plan in ("enterprise", "plus", "professional", "unlimited"):
-            user_plan = header_plan
-        else:
-            try:
-                async with httpx.AsyncClient() as client:
-                    response = await client.get(
-                        "http://billing_service:8001/billing/subscription",
-                        headers={"x-user-id": user_id},
-                        timeout=5.0,
-                    )
-                    if response.status_code == 200:
-                        data = response.json()
-                        user_plan = data.get("plan", "developer").lower()
-                        if data.get("is_dev"):
-                            user_plan = "unlimited"
-            except Exception:
-                pass
-        
-        rag_limits = {
-            "developer": 5, "free": 5,
-            "plus": 100, "professional": 100,
-            "enterprise": -1, "unlimited": -1,
+        header_role = request.headers.get("x-user-role", "free_user").lower()
+
+        # Role encodes plan tier: free_user, plus_user, max_user, team_user, team_admin, org_admin
+        is_paid_user = header_role in ("plus_user", "max_user", "team_user", "team_admin", "org_admin") or unlimited_credits
+
+        # Role-based RAG document limits
+        role_limits = {
+            "free_user": 5,
+            "plus_user": 100,
+            "max_user": 1000,
+            "team_user": -1,  # Unlimited
+            "team_admin": -1,  # Unlimited
+            "org_admin": -1,  # Unlimited
         }
-        max_docs = rag_limits.get(user_plan, 5)
-        
+        max_docs = role_limits.get(header_role, 5)
+
         if max_docs > 0:
             count_result = await session.execute(
                 select(func.count(MemoryRecord.id)).where(
@@ -88,7 +73,7 @@ async def create_rag_memory(
                 )
             )
             current_count = count_result.scalar() or 0
-            
+
             if current_count >= max_docs:
                 raise HTTPException(
                     status_code=429,
