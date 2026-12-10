@@ -396,7 +396,8 @@ class PgVectorSearch:
             if not scopes:
                 return {}
 
-            union_query = " UNION ALL ".join(scopes)
+            # each scope has its own ORDER BY ... LIMIT, so each must be parenthesised for UNION ALL to be valid SQL
+            union_query = " UNION ALL ".join(f"({q.strip()})" for q in scopes)
             result = await session.execute(text(union_query), params)
             rows = result.fetchall()
 
@@ -428,6 +429,10 @@ class PgVectorSearch:
 
         except Exception as e:
             logger.error(f"Multi-scope pgvector search failed: {e}")
+            try:   # leave the session usable for the caller's fallback (an aborted transaction failed every later query)
+                await session.rollback()
+            except Exception:
+                pass
             return {}
 
     async def search_bm25(
